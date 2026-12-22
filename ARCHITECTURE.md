@@ -9,6 +9,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Browser sign-in, vehicle selection, options and reauthentication | `config_flow.py` and `gm_auth/` |
 | Config entry migration, restoring state, starting and stopping services, removal | `__init__.py` |
 | GM requests, advertised commands, allowed routes, receipts and status links | `http.py` and `vehicle.py` |
+| Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
 | Google enrollment, GM registration, decoding and listener lifecycle | `google_receiver.py`, `push_api.py`, `push_client.py` and `push.py` |

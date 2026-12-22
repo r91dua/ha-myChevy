@@ -33,7 +33,7 @@
         "data_description": {
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
           "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
-          "save_notification_payloads": "Includes unredacted results for all message types. Anyone who can view Notification history may see precise locations, vehicle IDs and other private data. Turning this off deletes saved payloads and keeps the summaries.",
+          "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
           "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
         }
       }
@@ -73,7 +73,7 @@
         "data_description": {
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
           "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
-          "save_notification_payloads": "Includes unredacted results for all message types. Anyone who can view Notification history may see precise locations, vehicle IDs and other private data. Turning this off deletes saved payloads and keeps the summaries.",
+          "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
           "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
         }
       }

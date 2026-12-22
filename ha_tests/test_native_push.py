@@ -421,9 +421,8 @@ async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
         newest, original = attributes()["notifications"]
         assert "payload" not in original
         assert newest["payload"] == {
-            "data": {"type": "EV_COMMAND_RESPONSE", "vin": REDACTED, "requestId": REDACTED,
-                     "token": REDACTED, "results": [{"status": "SUCCESS", "soc": 74, "odo": 12000.5}]},
-            "notification": {"body": REDACTED, "title": REDACTED},
+            **source,
+            "data": dict(source["data"], results=[{"status": "SUCCESS", "soc": 74, "odo": 12000.5}]),
         }
         assert source["data"]["vin"] == VIN
         assert len(events) == 2 and all("payload" not in event.data for event in events)
@@ -434,7 +433,8 @@ async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
         assert stored["records"][0]["payload"] == newest["payload"]
         assert "payload" not in stored["records"][1]
         for private in (VIN, "private-request", "private-token", "private-body", "private-title"):
-            assert private not in str((stored, attributes(), events))
+            assert private in str(stored) and private in str(attributes())
+            assert private not in str(events)
             assert private not in str([r.getMessage() for r in caplog.records
                                        if r.name.startswith("custom_components.chevy_on_demand")])
 
@@ -474,14 +474,10 @@ async def test_silent_ev_response_history_and_reload(hass):
         source = {"priority": "high", "data": dict(data, silentContent=encoded), "from": "private-sender"}
         listener.callback(source, "good", None)
         newest, prior = hass.states.get(entity).attributes["notifications"]
-        assert prior["payload"]["data"]["silentContent"] == REDACTED
+        assert prior["payload"]["data"]["silentContent"] == '{"bad":'
         assert newest["kind"] == "command_response" and newest["vehicle_match"] == "matched"
         assert newest["refresh_result"] == "not_applicable" and not newest["refresh_triggered"]
-        expected = dict(response, ref=REDACTED)
-        assert newest["payload"] == {
-            "priority": "high", "from": REDACTED,
-            "data": dict(data, vin=REDACTED, messageId=REDACTED, silentContent=expected),
-        }
+        assert newest["payload"] == {**source, "data": dict(data, silentContent=response)}
         assert source["data"]["silentContent"] == encoded
         assert len(events) == 2 and all("payload" not in event.data for event in events)
         assert entry.runtime_data.push.connected
@@ -490,7 +486,8 @@ async def test_silent_ev_response_history_and_reload(hass):
         assert hass.states.get(entity).attributes["notifications"] == [newest, prior]
         stored = await history_store(hass, entry).async_load()
         assert stored["records"][0]["payload"] == newest["payload"]
-        assert "private-" not in str(stored) and VIN not in str(stored)
+        assert stored["records"][0]["payload"]["data"]["silentContent"]["ref"] == "private-ref"
+        assert "private-" not in str(events) and VIN not in str(events)
         net.reads.assert_awaited_once_with(VIN)
 
 
@@ -537,7 +534,7 @@ async def test_full_results_for_all_notification_types(hass, kind, caplog):
         row = entry.runtime_data.push.history.records[0].public()
         captured = row["payload"]["data"]
         assert captured["results"] == results
-        assert captured["lat"] == captured["vin"] == REDACTED
+        assert captured == data
         results["unfamiliar-2"].clear()
         assert captured["results"]["unfamiliar-2"] == [0, False, None]
         assert len(events) == 1 and "sample-id" not in str(events[0].data)
@@ -1126,3 +1123,144 @@ async def test_poll_preserves_previous_gps_if_the_returned_fix_is_older(hass):
                          "gpsutc": now.timestamp() - 120}]})
         assert entry.runtime_data.data.metrics.battery == 82
         assert entry.runtime_data.data.metrics.location == (11, 12)
+
+
+@pytest.mark.parametrize("action", ["lockDoor", "unlockDoor", "start", "cancelStart", "alert", "stopCharging", "unexpected"])
+async def test_complete_firebase_commands_are_visible_only_in_capture(hass, action, caplog):
+    """Unknown command responses must be inspectable before we know their event codes."""
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=True)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        entity = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+        delivery = {
+            "priority": "normal", "from": "example-sender", "fcmMessageId": "example-fcm-id",
+            "data": {
+                "type": action, "eventCode": "EXAMPLE_EVENT", "serviceCode": "SILENT_PUSH",
+                "status": "SUCCESS", "url": "https://example.invalid/status/example",
+                "completionTime": "2026-01-01T12:00:02Z", "requestTime": "2026-01-01T12:00:00Z",
+                "moreInfo": "true", "vin": VIN, "messageId": "example-message", "routeTo": "example-route",
+                "unknown-field": {"example": [True, 12, "sample"]},
+            },
+        }
+        listener.callback(delivery, "internal-delivery-key", None)
+        row = hass.states.get(entity).attributes["notifications"][0]
+        assert row["source"] == "firebase" and row["payload"] == delivery
+        assert "full_firebase" not in row and "internal-delivery-key" not in str(row)
+        assert "private-destination" not in str(row) and "private-secret" not in str(row)
+        assert len(events) == 1 and "payload" not in events[0].data
+        assert "example-route" not in str(events)
+        assert "example-route" not in str([r.getMessage() for r in caplog.records
+                                          if r.name.startswith("custom_components.chevy_on_demand")])
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        assert hass.states.get(entity).attributes["notifications"][0] == row
+        assert entry.runtime_data.command_result is None
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_firebase_copy_is_bounded_and_independent_of_processing():
+    from custom_components.chevy_on_demand.payload import MAX_FIREBASE_BYTES, firebase_payload
+
+    nested = {}
+    for _ in range(40):
+        nested = {"deep": nested}
+    for bad in (nested, {"body": "z" * MAX_FIREBASE_BYTES}, {"unserializable": object()}):
+        assert firebase_payload(bad) == {"_truncated": TRUNCATED}
+    raw = {"data": {"silentContent": "not an object", "unexpected": [0, False, None]}}
+    copy = firebase_payload(raw)
+    assert copy == raw
+    raw["data"]["unexpected"].clear()
+    assert copy["data"]["unexpected"] == [0, False, None]
+
+
+async def test_vehicle_details_uses_existing_read_and_restores_without_capture(hass):
+    from custom_components.chevy_on_demand.vehicle import command_support
+
+    response = {
+        "vin": VIN,
+        "onstarInfo": {"onstarInfo": {"ownerAccount": "private-owner", "address": "private-address"}},
+        "metadata": {"metadata": {
+            "features": {"remoteStart": {"supported": True}, "accessToken": "private-key"},
+            "primaryVehArchCd": "GLOBAL_B", "rpoCodes": ["EX1", "EX2", VIN],
+            "account": "private-account",
+        }},
+        "commands": {
+            "permissions": {
+                "userPermissions": ["EXAMPLE"], "accountPermissions": [],
+                "devicePermissions": [{"id": "private-device", "permissions": ["DEMO"],
+                                      "disabledPermissions": [{"code": "TEST", "reason": "Example reason"}]}],
+            },
+            "vehicleCommands": [
+                {"name": "diagnostics", "isEligible": True, "serviceId": "demo-service",
+                 "metaData": {"supportedDiagnostics": ["ODOMETER", "EV BATTERY LEVEL", "ODOMETER"],
+                              "additional": {"allowed": True, "password": "private-password"}}},
+                {"name": "lockDoor", "isEligible": False, "inEligibleReason": "Test reason",
+                 "url": f"https://example.invalid/{VIN}", "isPrivSessionRequired": True},
+            ],
+        },
+    }
+    with (
+        network() as net,
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=command_support(response))) as get,
+    ):
+        entry = await login(hass, push_enabled=False, save_notification_payloads=False)
+        registry = er.async_get(hass)
+        entity = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_vehicle_details")
+        state = hass.states.get(entity)
+        assert state.state == "2"
+        attrs = state.attributes
+        assert attrs["architecture"] == "GLOBAL_B"
+        assert attrs["rpo_codes"] == ["EX1", "EX2"]
+        assert attrs["features"] == {"remoteStart": {"supported": True}}
+        assert attrs["permissions"]["devicePermissions"][0]["disabledPermissions"][0]["code"] == "TEST"
+        assert attrs["permissions"]["accountPermissions"] == []
+        assert attrs["supported_diagnostics"] == ["ODOMETER", "EV BATTERY LEVEL"]
+        diagnostics, lock = attrs["vehicle_commands"]
+        assert diagnostics["metaData"]["additional"] == {"allowed": True}
+        assert diagnostics["serviceId"] == "demo-service"
+        assert lock["inEligibleReason"] == "Test reason" and lock["isPrivSessionRequired"]
+        assert "url" not in lock and "private-" not in str(attrs) and VIN not in str(attrs)
+        assert not attrs["cached"]
+        store = snapshot_store(hass, entry.entry_id)
+        cached = await store.async_load()
+        assert "private-" not in str(cached) and VIN not in str(cached)
+        cached["controls"]["details"]["onstarInfo"] = {"address": "private-address"}
+        cached["controls"]["details"]["features"]["refreshToken"] = "private-token"
+        await store.async_save(cached)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        restored = hass.states.get(entity)
+        assert restored.state == "2" and restored.attributes["cached"]
+        assert "private-" not in str(restored.attributes)
+        assert restored.attributes["vehicle_commands"] == attrs["vehicle_commands"]
+        get.assert_awaited_once_with(VIN)
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("diagnostics,expected", [(None, "unknown"), ([], "0"), ([{"name": "TEST_GROUP"}], "1")])
+async def test_vehicle_details_distinguishes_absent_and_empty_lists(hass, diagnostics, expected):
+    from custom_components.chevy_on_demand.vehicle import command_support
+
+    command = {"name": "diagnostics", "isEligible": True, "metaData": {"supportedDiagnostics": diagnostics}}
+    support = command_support({"vin": VIN, "commands": {"vehicleCommands": [command]}})
+    with network(), patch.object(VehicleClient, "capabilities", AsyncMock(return_value=support)):
+        await login(hass, push_enabled=False)
+        entity = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_vehicle_details")
+        assert hass.states.get(entity).state == expected
+        assert hass.states.get(entity).attributes["vehicle_commands"][0]["name"] == "diagnostics"
+
+
+async def test_mixed_history_respects_source_and_preserves_legacy_redactions():
+    from custom_components.chevy_on_demand.notification_history import Notification
+
+    base = dict(received_at="2026-01-01T00:00:00+00:00", kind="other", alert_type=None,
+                vehicle_match="matched", refresh_result="not_applicable")
+    legacy = {**base, "payload": {"eventCode": REDACTED, "vin": REDACTED}}
+    assert Notification.restore(legacy, save_payloads=True).payload == legacy["payload"]
+
+    full = {**base, "source": "firebase", "full_firebase": True,
+            "payload": {"eventCode": "EXAMPLE_CODE", "vin": VIN}}
+    assert Notification.restore(full, save_payloads=True).payload == full["payload"]
+    assert Notification.restore(full, save_payloads=False).payload is None
+    status = {**full, "source": "status_poll"}
+    assert Notification.restore(status, save_payloads=True).payload["vin"] == REDACTED

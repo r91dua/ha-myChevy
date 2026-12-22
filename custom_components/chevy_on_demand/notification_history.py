@@ -9,7 +9,7 @@ import re
 from homeassistant.exceptions import HomeAssistantError
 
 from .notifications import EV_TYPES
-from .payload import captured_payload
+from .payload import captured_payload, firebase_payload
 from .storage import history_store
 from .vehicle import Command
 
@@ -37,6 +37,10 @@ class Notification:
         row = asdict(self)
         if self.payload is None:
             del row["payload"]
+        elif self.source == "firebase":
+            # Only private storage uses this marker. Legacy entries have no
+            # marker and must still go through the older privacy filter.
+            row["full_firebase"] = True
         if self.telemetry_result is None:
             del row["telemetry_result"]
         if self.command is None:
@@ -70,9 +74,13 @@ class Notification:
         try:
             fields = dict(data)
             saved = fields.pop("payload", None)
+            full_firebase = fields.pop("full_firebase", False) is True
             item = cls(**fields)
             if save_payloads:
-                item.payload = captured_payload(saved)
+                if item.source == "firebase" and full_firebase:
+                    item.payload = firebase_payload(saved, restore=True)
+                else:
+                    item.payload = captured_payload(saved)
             stamp = datetime.fromisoformat(item.received_at)
             if (stamp.tzinfo is None or stamp.isoformat() != item.received_at
                     or item.source not in {"firebase", "status_poll"}
@@ -156,7 +164,8 @@ class NotificationHistory:
 
     def add(self, item, payload=None):
         if not self._closed:
-            item.payload = captured_payload(payload) if self.save_payloads else None
+            capture = firebase_payload if item.source == "firebase" else captured_payload
+            item.payload = capture(payload) if self.save_payloads else None
             self.records.appendleft(item)
             self._publish()
 

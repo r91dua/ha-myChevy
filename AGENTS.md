@@ -7,6 +7,7 @@ These instructions apply to the whole repository. Before editing, read [the arch
 - Use push first. Check a trusted pending command URL only while push is disconnected, every six seconds within the original 90 seconds. Recheck connectivity after waiting. Never resend a command to discover its status. EV refresh is a single query.
 - Treat command confirmation and sensor measurements separately. Require an exact live request reference for confirmation. Never infer lock or window state from a successful command.
 - Apply validated push and final status readings with payload capture both off and on. Keep partial updates local to the supplied fields. Protect newer measurements and GPS fixes from late replies.
+- Reuse the controls snapshot for Vehicle details. Keep personal account fields out. Preserve full Firebase history only when capture is enabled, keep HTTP status filtering separate and test both formats across reload and opt-out.
 - Keep scheduled reads, optional charging alert reads and explicit vehicle refreshes separate. Respect GM cooldowns. Avoid extra requests, vehicle wakeups and silent changes to defaults.
 - Preserve the integration domain, entity unique IDs, units, event schema and stored data. Include a migration and regression test for incompatible changes.
 

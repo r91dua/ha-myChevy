@@ -151,7 +151,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    async_add_entities([NotificationHistorySensor(coordinator)])
+    async_add_entities([NotificationHistorySensor(coordinator), VehicleDetailsSensor(coordinator)])
     descriptions = list(HEALTH_DESCRIPTIONS)
     if coordinator.is_electric is not False:
         descriptions.extend(EV_DESCRIPTIONS)
@@ -182,6 +182,39 @@ async def async_setup_entry(
 
     entry.async_on_unload(coordinator.async_add_listener(add_diagnostic_groups))
     add_diagnostic_groups()
+
+
+class VehicleDetailsSensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
+    """Show the supported diagnostic count and GM's capability descriptions."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Vehicle details"
+    _attr_icon = "mdi:car-info"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # The coordinator already persists the latest capability snapshot. Avoid
+    # recording large metadata arrays on every refresh.
+    _unrecorded_attributes = frozenset({
+        "vehicle_commands", "features", "permissions", "supported_diagnostics", "rpo_codes",
+    })
+
+    def __init__(self, coordinator: OnDemandCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_device_info = coordinator.device
+        self._attr_unique_id = f"{coordinator.vin}_vehicle_details"
+
+    @property
+    def native_value(self) -> int | None:
+        snapshot = self.coordinator.data
+        diagnostics = snapshot.capability.details.get("supported_diagnostics") if snapshot else None
+        # No list from GM does not mean the vehicle supports zero diagnostics.
+        return len(diagnostics) if diagnostics is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        snapshot = self.coordinator.data
+        if snapshot and snapshot.capability.details:
+            return {**snapshot.capability.details, **snapshot.freshness("controls")}
+        return None
 
 
 class NotificationHistorySensor(SensorEntity):

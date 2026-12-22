@@ -16,6 +16,7 @@ from .telemetry import (
     scalar,
 )
 from .vehicle import Command, ControlSupport
+from .vehicle_details import clean_details
 
 
 @dataclass
@@ -103,6 +104,7 @@ class Snapshot:
                         if isinstance(unsupported, (list, tuple)) else (),
                         tuple(command for command in Command if command.value in legacy)
                         if isinstance(legacy, (list, tuple)) else (),
+                        details=clean_details(record.get("details")),
                     )
             except (ValueError, CloudError):
                 continue

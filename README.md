@@ -56,6 +56,16 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 - **Polling interval** in whole minutes controls scheduled reads. Zero disables the schedule. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
 - **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Turn this off if you want to avoid these reads. EV telemetry in a command response is handled separately.
 
+### Check what GM advertises for your vehicle
+
+After upgrading to 0.5.10, press **Read vehicle data** once. Open the vehicle's **Diagnostic → Vehicle details** and expand its attributes. This sensor uses the existing command eligibility read and works with payload capture off. **Refresh EV telemetry** only updates EV measurements.
+
+- `supported_diagnostics` lists distinct diagnostic names from GM's command metadata. The sensor state is the count. If GM omits the list, the state is **Unknown** and other attributes can still be available.
+- `vehicle_commands` shows command names, eligibility, reasons and available metadata. `features`, `permissions`, `rpo_codes` and `architecture` appear when supplied. HA omits account details, device IDs and command URLs from this sensor.
+- Check `fetched_at` and `cached` after a restart. The sensor shares the controls snapshot and adds no scheduled requests.
+
+For example, search the attributes for `VEH_SECURE_STATUS`. Even if it appears, an advertised capability alone cannot establish whether doors are locked or windows are closed.
+
 ### Update EV sensors from push
 
 With push enabled, a successful `EV_COMMAND_RESPONSE` silent push can update the existing EV sensors and GPS tracker without another request. **Save notification payloads can stay off.** The integration checks the selected VIN, checks the EV session's vehicle ID when available, and requires one result with a valid charge percentage and measurement time. It ignores duplicate and older measurements. Old notifications are never replayed.
@@ -83,7 +93,7 @@ With push enabled, the integration registers its own receiver in the background 
 
 ### Inspect a notification payload
 
-**Privacy change in 0.5.7.** If you already enabled payload capture, new messages now include the full contents of `results` for every notification type. Anyone who can view the sensor can see these values, including precise coordinates, vehicle IDs and any sensitive text GM includes. Turn capture off before updating if you do not want this data saved.
+**Privacy change in 0.5.10.** If capture is already enabled, all new Firebase messages appear without field redaction. This includes lock, unlock, climate, charging, unknown events and messages for other vehicles delivered to this receiver. Anyone who can read the sensor may see VINs, URLs, request references, message IDs, GPS coordinates, private text or secrets in the delivery. Disable capture before upgrading if you do not want these details stored. Never post the history publicly.
 
 **Save notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, enable payload capture, and submit. You can also choose this option during initial setup. Capturing a status response does not require a connected push receiver.
 
@@ -95,10 +105,10 @@ Open the vehicle's **Diagnostic → Notification history → Details** and expan
   "data": {
     "eventCode": "EV_COMMAND_RESPONSE",
     "serviceCode": "SILENT_PUSH",
-    "vin": "[redacted]",
+    "vin": "EXAMPLE_VIN",
     "moreInfo": "true",
     "silentContent": {
-      "ref": "[redacted]",
+      "ref": "example-request",
       "success": true,
       "results": [{"soc": 71, "cstate": "ACTIVE", "cplug": "connected"}]
     }
@@ -108,9 +118,11 @@ Open the vehicle's **Diagnostic → Notification history → Details** and expan
 
 For an EV command response, look under `payload.data.silentContent`. The integration decodes up to two layers of JSON. When `success` is true, the first result may include charge percentage (`soc`), charging state (`cstate`) and plug status (`cplug`). A failure may include an error code. GM may omit the command name or any of these readings.
 
-The `moreInfo` flag does not trigger a lookup. Sensor updates and command confirmations use the incoming delivery before any history filtering. Updating cannot recover previously redacted fields.
+The `moreInfo` flag does not trigger a lookup. Sensor updates and command confirmations use the incoming delivery independently of capture. Updating cannot recover previously redacted fields.
 
-The integration keeps all fields inside `results`, including nested metrics and readings with additional decimal places. Outside `results`, the usual filters still mask VINs, sender IDs, request references and unrecognized values. Each message allows 16 KiB total for results and 2 KiB for the surrounding data. A result that cannot fit or be serialized shows `[truncated]`. Very deep or large messages may also be truncated.
+For `source: firebase`, inspect the original fields under `payload`, even for `kind: other`. A lock reply might include `data.eventCode`, `data.type`, `data.status`, `data.url`, `data.requestTime` and `data.completionTime`. Capture never opens the URL or changes how the integration confirms commands. A message larger than 32 KiB, nested beyond 32 levels or unsafe to serialize shows a truncation marker.
+
+For `source: status_poll`, only matched final HTTP replies are saved. Their `results` remain unredacted up to 16 KiB. The surrounding 2 KiB of fields still use the HTTP privacy filter.
 
 Payloads follow the same 50-entry limit and survive restarts. **Turn the setting off to erase saved payloads while keeping the summaries.** Pausing push alone keeps them. Previous backups or external copies may remain. This setting does not change polling, alert-triggered reads or the contents of `chevy_push_received`.
 

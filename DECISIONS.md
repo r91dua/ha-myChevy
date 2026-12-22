@@ -24,4 +24,8 @@ A matched final status response can contain only a subset of readings. Accept re
 
 Use the original delivery or matched status body for validation. Never use history as the source of sensor updates. A malformed message should be counted and skipped without dropping the receiver. The HA push event contains metadata only. Status checks do not emit push events.
 
-History retains up to 50 entries across restarts. Capture defaults off. Enabling it stores bounded, unredacted `results` for all notification types, including possible locations and identifiers, with filters around the rest of the payload. Only capture-enabled history includes matched final status responses. Turning capture off clears saved payloads and retains summaries. The separate vehicle snapshot can still include GPS. See [Security and privacy](SECURITY.md) before changing these boundaries.
+History retains up to 50 entries across restarts. Capture defaults off. With capture enabled, all new Firebase deliveries retain the full decoded message so unknown event codes and correlation fields can be investigated. Keep copies bounded and separate from authentication state. Only the private journal marks the new format. Legacy payloads stay filtered. Matched final HTTP status replies keep the narrower unredacted `results` rule. Turning capture off clears saved payloads and retains summaries. The separate vehicle snapshot can still include GPS. See [Security and privacy](SECURITY.md) before changing these boundaries.
+
+## Reuse vehicle details
+
+GM supplies capability information alongside command eligibility. Extract selected fields during normal reads and validate them again on cache restore. Keep personal account sections out of the snapshot. An absent diagnostics list means unknown support. An explicit empty list has count zero. A listed diagnostic indicates a capability. Establishing current vehicle state requires an actual measurement.

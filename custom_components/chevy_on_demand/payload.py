@@ -1,4 +1,4 @@
-"""Capture complete notification results inside a filtered push envelope."""
+"""Keep Firebase diagnostic copies separate from filtered HTTP and legacy payloads."""
 
 import json
 import re
@@ -12,6 +12,7 @@ from .vehicle import COMMAND_LABELS, COMMAND_NAMES
 CONF_SAVE_PAYLOADS = "save_notification_payloads"
 REDACTED = "[redacted]"
 TRUNCATED = "[truncated]"
+MAX_FIREBASE_BYTES = 32 * 1024
 MAX_BYTES = 2048
 MAX_RESULTS_BYTES = 16 * 1024
 MAX_ENCODED_CHARS = 2 * MAX_RESULTS_BYTES
@@ -96,8 +97,58 @@ def decode_silent_content(value: object):
             value = json.loads(value)
         except (ValueError, RecursionError):
             return REDACTED
-    # A third layer or a scalar is not an EV response. Never retain raw text.
+    # A third layer or a scalar cannot be used as an EV measurement.
     return value if isinstance(value, dict) else REDACTED
+
+
+def firebase_payload(payload: object, *, restore: bool = False) -> dict | None:
+    """Copy all fields of the decoded delivery, without receiver or session context.
+
+    No command or event allowlist applies here. Even a message we cannot
+    classify may contain the exact fields needed to understand a new GM event.
+    """
+    if not isinstance(payload, dict):
+        return None
+    truncated = {"_truncated": TRUNCATED}
+    try:
+        encoded = orjson.dumps(payload)
+        if len(encoded) > MAX_FIREBASE_BYTES:
+            return truncated
+        result = orjson.loads(encoded)
+        if not restore:
+            # Preserve the readable JSON objects shown by previous versions.
+            # Malformed or non-object content is useful too, so keep it verbatim.
+            for section in (result, result.get("data")):
+                if not isinstance(section, dict):
+                    continue
+                content = decode_silent_content(section.get("silentContent"))
+                try:
+                    if isinstance(content, dict):
+                        # Verify the parsed copy is safe for HA serialization.
+                        orjson.dumps(content)
+                        section["silentContent"] = content
+                    if isinstance(section.get("results"), str):
+                        section["results"] = orjson.loads(_encode_results(section["results"]))
+                except (ValueError, TypeError, RecursionError):
+                    # Keep the original string if expansion cannot be represented.
+                    continue
+        # Deeply nested JSON can break HA's state and history serialization.
+        # Check the expanded copy, including JSON that arrived inside strings.
+        if len(orjson.dumps(result)) > MAX_FIREBASE_BYTES or _too_deep(result):
+            return truncated
+        return result
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return truncated
+
+
+def _too_deep(value: object, depth: int = 0) -> bool:
+    if depth > 32:
+        return True
+    if isinstance(value, dict):
+        return any(_too_deep(child, depth + 1) for child in value.values())
+    if isinstance(value, list):
+        return any(_too_deep(child, depth + 1) for child in value)
+    return False
 
 
 def _bounded(result: dict) -> dict:
@@ -128,7 +179,7 @@ def _encode_results(value: object) -> bytes:
 
 
 def captured_payload(payload: object) -> dict | None:
-    """Copy results for every event type. Filter the surrounding envelope."""
+    """Filter HTTP status and legacy history. Preserve their existing results policy."""
     if not isinstance(payload, dict):
         return None
     remaining = 64

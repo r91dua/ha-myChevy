@@ -26,6 +26,7 @@ from .telemetry import (
     VehicleHealth,
     vehicle_health,
 )
+from .vehicle_details import vehicle_details
 
 GARAGE_URL = f"https://{GM_HOST}/API-10278/mbff/garage-assets/v1/assets"
 DETAILS_URL = f"https://{GM_HOST}/API-10276/mbff/vehicle-details/v1"
@@ -204,6 +205,7 @@ class ControlSupport:
     advertised: dict[str, str] = field(default_factory=dict)
     unsupported_routes: tuple[str, ...] = ()
     legacy_actions: tuple[Command, ...] = ()
+    details: dict = field(default_factory=dict, repr=False)
 
     def available_commands(self) -> dict[str, dict[str, str | list[str]]]:
         """List every eligible GM command, even when HA has no matching action."""
@@ -301,7 +303,10 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         cabin_routes = matches.get(CABIN_START_COMMAND)
         if (cabin_routes is not None or legacy_start) and _command_url(Command.START, vin, legacy=legacy_start) not in (cabin_routes or ()):
             unsupported.add(CABIN_START_COMMAND)
-    return ControlSupport(support, catalog, tuple(sorted(unsupported)), tuple(legacy_actions))
+    return ControlSupport(
+        support, catalog, tuple(sorted(unsupported)), tuple(legacy_actions),
+        details=vehicle_details(response),
+    )
 
 
 class VehicleClient:
