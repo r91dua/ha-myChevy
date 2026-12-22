@@ -181,6 +181,7 @@ class NotificationHistorySensor(SensorEntity):
         records = self.history.records
         return {
             "capacity": LIMIT,
+            "payload_capture_enabled": self.history.save_payloads,
             "last_received": records[0].received_at if records else None,
             "last_notification": (records[0].alert_type or records[0].kind) if records else None,
             "notifications": [row.public() for row in records],

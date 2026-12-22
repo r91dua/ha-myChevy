@@ -26,6 +26,7 @@ from homeassistant.helpers.selector import (
 from . import CONFIG_ENTRY_MINOR_VERSION, CONF_POLL_INTERVAL, DOMAIN, INITIAL_READ_PENDING
 from .gm_auth import BrowserAttempt, GMAuth
 from .http import AuthError, CloudError
+from .payload import CONF_SAVE_PAYLOADS
 from .push import CONF_PUSH, CONF_READ, VERIFY_PUSH
 from .storage import account_key, token_store
 from .units import AUTOMATIC, UNIT_PREFERENCES, async_apply_unit_options
@@ -40,6 +41,7 @@ def settings_fields(options: Mapping[str, Any], *, new=False) -> dict:
     return {
         vol.Required(CONF_PUSH, default=options.get(CONF_PUSH, new)): bool,
         vol.Required(CONF_READ, default=options.get(CONF_READ, True)): bool,
+        vol.Required(CONF_SAVE_PAYLOADS, default=options.get(CONF_SAVE_PAYLOADS, False)): bool,
         vol.Required(CONF_POLL_INTERVAL, default=options.get(CONF_POLL_INTERVAL, 0)): NumberSelector(
             NumberSelectorConfig(
                 min=0, max=timedelta.max.days * 1440, mode=NumberSelectorMode.BOX, unit_of_measurement="min",

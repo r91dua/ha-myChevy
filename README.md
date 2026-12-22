@@ -65,6 +65,29 @@ With push enabled, the integration registers its own receiver in the background 
 - **Notification history** counts up to 50 notifications. Its `notifications` attribute lists the newest first, including receipt time, alert type, vehicle match and read outcome. It survives normal restarts and reauthentication. Only new deliveries are recorded.
 - Listen for `chevy_push_received` in **Developer Tools → Events**. Recognized labels include charging started, completed and interrupted. GM decides which messages are sent. Use these as hints and check the readings before acting.
 
+### Inspect a notification payload
+
+**Save redacted notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, turn on the setting and submit. Check that push is enabled. You can also choose this option during initial setup.
+
+Open the vehicle's **Diagnostic → Notification history → Details** and expand `notifications`. The newest alert is first. Confirm `payload_capture_enabled` is true. Only new, successfully decoded notifications get a `payload` field. For example, a command response might contain the following illustrative data.
+
+```json
+{
+  "data": {
+    "type": "EV_COMMAND_RESPONSE",
+    "command": "getVehicleChargingMetrics",
+    "status": "SUCCESS",
+    "vin": "[redacted]"
+  }
+}
+```
+
+The integration retains the field structure, recognized commands and statuses, and selected readings such as state of charge. It masks identifiers, credentials, coordinates, arbitrary text and unrecognized values. Large or deeply nested data may show `[truncated]`. Each redacted copy is limited to 2 KiB. Anyone with access to this sensor can see these details.
+
+Payloads follow the same 50-entry limit and survive restarts. **Turn the setting off to erase saved payloads while keeping the summaries.** Pausing push alone keeps them. Previous backups or external copies may remain. This setting does not change polling, alert-triggered reads or the contents of `chevy_push_received`.
+
+### Optional dashboard
+
 For an optional dashboard, copy [equinox_alerts.yaml](dashboards/equinox_alerts.yaml) into `dashboards/`, replace the example sensor IDs throughout with your own and merge the following into `configuration.yaml`. Restart HA.
 
 ```yaml
@@ -95,7 +118,7 @@ python -m pip install -r requirements-test.txt
 python -m pytest --asyncio-mode=auto -q ha_tests
 ```
 
-The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`), message decoding (`push_client.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
+The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`), message decoding (`push_client.py`), payload redaction (`payload.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
 
 ### Publishing an update
 

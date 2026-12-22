@@ -8,14 +8,12 @@ import re
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .notifications import EV_TYPES
+from .payload import redacted_payload
 from .storage import history_store
 
 _LOGGER = logging.getLogger(__name__)
 LIMIT = 50
-EV_TYPES = {
-    "charging.started", "completed", "aborted", "plugin", "discharging", "pnc.failure",
-    "public.session", "general.alert", "general.info", "general.news",
-}
 SKIPPED = {"not_applicable", "unidentified_vehicle", "different_vehicle", "disabled", "cooldown", "stopping"}
 ATTEMPTED = {"pending", "completed", "partial", "failed", "interrupted"}
 
@@ -28,10 +26,18 @@ class Notification:
     vehicle_match: str
     refresh_result: str
     fingerprint: str | None = field(default=None, repr=False)
+    payload: dict | None = field(default=None, repr=False)
+
+    def stored(self):
+        """Exclude the optional field entirely when capture is disabled."""
+        row = asdict(self)
+        if self.payload is None:
+            del row["payload"]
+        return row
 
     def public(self):
         """Opt in to each public attribute so future private fields stay private."""
-        return {
+        row = {
             "received_at": self.received_at,
             "kind": self.kind,
             "alert_type": self.alert_type,
@@ -39,14 +45,21 @@ class Notification:
             "refresh_result": self.refresh_result,
             "refresh_triggered": self.refresh_result in ATTEMPTED,
         }
+        if self.payload is not None:
+            row["payload"] = self.payload
+        return row
 
     @classmethod
-    def restore(cls, data):
+    def restore(cls, data, *, save_payloads=False):
         """Never expose arbitrary fields or free text from a malformed store."""
         if not isinstance(data, dict):
             return None
         try:
-            item = cls(**data)
+            fields = dict(data)
+            saved = fields.pop("payload", None)
+            item = cls(**fields)
+            if save_payloads:
+                item.payload = redacted_payload(saved)
             stamp = datetime.fromisoformat(item.received_at)
             if (stamp.tzinfo is None or stamp.isoformat() != item.received_at
                     or item.kind not in {"charging_hint", "command_response", "other"}
@@ -63,7 +76,8 @@ class Notification:
 
 
 class NotificationHistory:
-    def __init__(self, hass, entry, vehicle):
+    def __init__(self, hass, entry, vehicle, *, save_payloads=False):
+        self.save_payloads = save_payloads
         self.store = history_store(hass, entry)
         self.vehicle = vehicle
         self.records = deque(maxlen=LIMIT)
@@ -80,12 +94,41 @@ class NotificationHistory:
         if not isinstance(data, dict) or data.get("vehicle") != self.vehicle:
             return
         if isinstance(rows := data.get("records"), list):
+            rewrite = len(rows) > LIMIT
             for row in rows[:LIMIT]:
-                if item := Notification.restore(row):
+                item = Notification.restore(row, save_payloads=self.save_payloads)
+                if item is not None:
                     self.records.append(item)
+                if isinstance(row, dict) and "payload" in row:
+                    # Reapply current privacy rules after a restore or interrupted opt-out.
+                    rewrite |= item is None or item.payload is None or row["payload"] != item.payload
+            if rewrite:
+                await self._save_redacted_history()
+
+    async def async_set_capture(self, enabled: bool) -> None:
+        """Apply the setting without restarting the listener or erasing summaries."""
+        if enabled == self.save_payloads:
+            return
+        self.save_payloads = enabled
+        if not enabled:
+            for row in self.records:
+                row.payload = None
+        if self.notify:
+            self.notify()
+        if not enabled:
+            await self._save_redacted_history()
+
+    async def _save_redacted_history(self):
+        # Replace any queued write immediately, including one created just before opt-out.
+        self._changed = True
+        try:
+            await self.store.async_save(self._snapshot())
+        except (HomeAssistantError, OSError, ValueError):
+            _LOGGER.warning("Unable to rewrite Chevrolet history after redaction")
+            self._publish()
 
     def _snapshot(self):
-        return {"vehicle": self.vehicle, "records": [asdict(item) for item in self.records]}
+        return {"vehicle": self.vehicle, "records": [item.stored() for item in self.records]}
 
     def _publish(self):
         self._changed = True
@@ -95,8 +138,9 @@ class NotificationHistory:
         if self.notify:
             self.notify()
 
-    def add(self, item):
+    def add(self, item, payload=None):
         if not self._closed:
+            item.payload = redacted_payload(payload) if self.save_payloads else None
             self.records.appendleft(item)
             self._publish()
 

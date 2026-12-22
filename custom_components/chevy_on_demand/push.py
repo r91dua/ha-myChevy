@@ -18,6 +18,7 @@ from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
 from .notification_history import Notification, NotificationHistory
 from .notifications import classify, digest, notification_type
+from .payload import CONF_SAVE_PAYLOADS
 from .push_api import Notifications
 from .push_client import ChevroletPushClient
 from .storage import push_store
@@ -57,7 +58,9 @@ class PushManager:
         self.coordinator = coordinator
         self.store = push_store(hass, entry)
         self.vehicle = digest(coordinator.vin)
-        self.history = NotificationHistory(hass, entry, self.vehicle)
+        self.history = NotificationHistory(
+            hass, entry, self.vehicle, save_payloads=entry.options.get(CONF_SAVE_PAYLOADS) is True
+        )
         self.attributes = {"registration": "disabled", "messages": 0, "discarded_messages": 0}
         self.connected = False
         self.entity_id = None
@@ -76,6 +79,8 @@ class PushManager:
 
     async def configure(self, *, verify=False, stop=False):
         async with self._lock:
+            if not stop:
+                await self.history.async_set_capture(self.entry.options.get(CONF_SAVE_PAYLOADS) is True)
             enabled = not stop and self.entry.options.get(CONF_PUSH, False)
             if self._enabled == enabled and not verify:
                 return
@@ -225,7 +230,7 @@ class PushManager:
 
     @callback
     def _receive(self, payload, persistent_id, context):
-        """Publish fixed labels only. A matching alert can trigger a read, never a command."""
+        """Keep push events metadata-only. Matching alerts can request reads only."""
         fingerprint = sha256(persistent_id.encode()).hexdigest() if persistent_id else None
         if fingerprint:
             if fingerprint in self._seen:
@@ -235,7 +240,7 @@ class PushManager:
         alert = notification_type(payload)
         stamp = dt_util.utcnow().isoformat()
         item = Notification(stamp, kind, alert, match, self._refresh_plan(kind, match), fingerprint)
-        self.history.add(item)
+        self.history.add(item, payload)
         self.attributes.update(messages=self.attributes["messages"] + 1, last_kind=kind, vehicle_match=match,
                                last_alert_type=alert, last_received=stamp)
         if self.notify:

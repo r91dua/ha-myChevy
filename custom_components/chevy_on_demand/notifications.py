@@ -4,7 +4,10 @@ from hashlib import sha256
 import json
 import re
 
-from .notification_history import EV_TYPES
+EV_TYPES = {
+    "charging.started", "completed", "aborted", "plugin", "discharging", "pnc.failure",
+    "public.session", "general.alert", "general.info", "general.news",
+}
 
 VIN = re.compile(r"(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])")
 CHARGE = re.compile(r"\b(?:charg(?:e|ed|ing)|plug(?:ged)? in|unplugged)\b", re.I)

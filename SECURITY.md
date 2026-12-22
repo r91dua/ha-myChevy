@@ -11,7 +11,9 @@ This integration can send real vehicle commands. Use an account and vehicle you 
 | Vehicle and device | HA config entries and registries contain vehicle identifiers, a generated device ID, options and an account identifier derived from the login subject. |
 | Push receiver | A separate private HA store holds installation-specific Google credentials, receiver keys, destination token when available and registration status. The destination is sent to GM along with the account email and this device's identity during enrollment. |
 | Readings | The local snapshot can include last reported GPS coordinates, vehicle health and supported controls. HA history, logs, dashboards, automations and backups can retain data independently. |
-| Notification history | Up to 50 classified alerts with timestamps, vehicle match, refresh outcome and a private deduplication fingerprint. Raw message bodies, VINs and receiver tokens are excluded from the history sensor and push events. |
+| Notification history | Up to 50 classified alerts with timestamps, vehicle match, refresh outcome and a private deduplication fingerprint. The optional payload setting is off by default. Raw message bodies, VINs and receiver tokens are excluded from the history sensor and push events. |
+
+When **Save redacted notification payloads** is enabled, new history entries include redacted JSON in the private HA store and in the sensor's `notifications` attribute. Field names, command results and vehicle readings can still reveal activity. Anyone able to read that sensor can inspect the data. Do not post it publicly. The integration excludes the notification list from HA Recorder and keeps payloads out of its custom push events. Turning the option off clears saved copies from this history, including after an interrupted shutdown. It cannot erase previous backups or copies collected by other software.
 
 The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
 

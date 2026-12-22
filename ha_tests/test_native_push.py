@@ -1,6 +1,7 @@
 """Chevrolet On Demand registration, reconnection and delivery without external calls."""
 
 import asyncio
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -17,7 +18,10 @@ from custom_components.chevy_on_demand import (
 )
 from custom_components.chevy_on_demand.gm_auth import GMAuth
 from custom_components.chevy_on_demand.http import CloudError
-from custom_components.chevy_on_demand.storage import account_key
+from custom_components.chevy_on_demand.payload import (
+    CONF_SAVE_PAYLOADS, MAX_BYTES, REDACTED, TRUNCATED, redacted_payload,
+)
+from custom_components.chevy_on_demand.storage import account_key, history_store
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
 from custom_components.chevy_on_demand.vehicle import ControlSupport, Metrics, Vehicle, VehicleClient
 
@@ -67,11 +71,11 @@ def network():
         commands.assert_not_awaited()
 
 
-async def login(hass):
+async def login(hass, **options):
     flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     form = await hass.config_entries.flow.async_configure(flow["flow_id"], {"redirect": "fixture"})
     assert form["step_id"] == "vehicle"
-    result = await hass.config_entries.flow.async_configure(form["flow_id"], {"vin": VIN})
+    result = await hass.config_entries.flow.async_configure(form["flow_id"], {"vin": VIN, **options})
     await hass.async_block_till_done()
     return result["result"]
 
@@ -289,8 +293,6 @@ async def test_missing_gm_registration_repaired_without_replacing_google_receive
 
 
 async def test_notification_history_limit_persistence_privacy_and_cleanup(hass):
-    from custom_components.chevy_on_demand.notification_history import history_store
-
     with network() as net:
         entry = await login(hass)
         listener = await asyncio.wait_for(net.clients.get(), 2)
@@ -378,3 +380,135 @@ async def test_history_restore_validates_and_handles_interrupted_reads(hass):
     other = NotificationHistory(hass, entry, "different")
     await other.async_load()
     assert not other.records
+
+
+async def set_capture(hass, entry, enabled):
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(form["flow_id"], {CONF_SAVE_PAYLOADS: enabled})
+    await hass.async_block_till_done()
+    assert entry.options[CONF_SAVE_PAYLOADS] is enabled
+
+
+async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass)
+        assert entry.options[CONF_SAVE_PAYLOADS] is False
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        entity = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+
+        def attributes():
+            return hass.states.get(entity).attributes
+
+        source = {"data": {"type": "EV_COMMAND_RESPONSE", "vin": VIN, "requestId": "private-request",
+                           "results": '[{"status":"SUCCESS","soc":74,"token":"private-token"}]'},
+                  "notification": {"body": "private-body", "title": "private-title"}}
+        listener.callback(source, "first", None)
+        assert not attributes()["payload_capture_enabled"]
+        assert "payload" not in attributes()["notifications"][0]
+        await set_capture(hass, entry, True)
+        assert attributes()["payload_capture_enabled"]
+        assert entry.runtime_data.push.connected and net.clients.empty()
+        listener.callback(source, "second", None)
+        listener.callback(source, "second", None)
+        newest, original = attributes()["notifications"]
+        assert "payload" not in original
+        assert newest["payload"] == {
+            "data": {"type": "EV_COMMAND_RESPONSE", "vin": REDACTED, "requestId": REDACTED,
+                     "results": [{"status": "SUCCESS", "soc": 74, "token": REDACTED}]},
+            "notification": {"body": REDACTED, "title": REDACTED},
+        }
+        assert source["data"]["vin"] == VIN
+        assert len(events) == 2 and all("payload" not in event.data for event in events)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        assert attributes()["notifications"] == [newest, original]
+        stored = await history_store(hass, entry).async_load()
+        assert stored["records"][0]["payload"] == newest["payload"]
+        assert "payload" not in stored["records"][1]
+        for private in (VIN, "private-request", "private-token", "private-body", "private-title"):
+            assert private not in str((stored, attributes(), events))
+            assert private not in str([r.getMessage() for r in caplog.records
+                                       if r.name.startswith("custom_components.chevy_on_demand")])
+
+        # Turn capture off with a history write still queued.
+        listener.callback(source, "third", None)
+        await set_capture(hass, entry, False)
+        assert not attributes()["payload_capture_enabled"]
+        assert len(attributes()["notifications"]) == 3
+        assert all("payload" not in row for row in attributes()["notifications"])
+        stored = await history_store(hass, entry).async_load()
+        assert all("payload" not in row for row in stored["records"])
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        await set_capture(hass, entry, True)
+        assert all("payload" not in row for row in attributes()["notifications"])
+        net.register.assert_awaited_once()
+        net.reads.assert_awaited_once_with(VIN)
+        await hass.config_entries.async_remove(entry.entry_id)
+        assert await history_store(hass, entry).async_load() is None
+
+
+async def test_capture_on_initial_setup_and_eviction(hass):
+    with network() as net:
+        entry = await login(hass, save_notification_payloads=True)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        for i in range(51):
+            listener.callback({"data": {"soc": i}}, f"msg-{i}", None)
+        await hass.config_entries.async_unload(entry.entry_id)
+        stored = await history_store(hass, entry).async_load()
+        assert [row["payload"]["data"]["soc"] for row in stored["records"]] == list(range(50, 0, -1))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_restore_scrubs_existing_payloads(hass, enabled):
+    from custom_components.chevy_on_demand.notification_history import NotificationHistory
+    entry = SimpleNamespace(entry_id="demo")
+    history = NotificationHistory(hass, entry, "test", save_payloads=enabled)
+    row = dict(received_at="2026-12-22T16:30:00+00:00", alert_type=None,
+               kind="command_response", vehicle_match="matched", refresh_result="not_applicable",
+               payload={"access_token": "private-data", "soc": 41})
+    await history.store.async_save({"vehicle": "test", "records": [row]})
+    await history.async_load()
+    public = history.records[0].public()
+    stored = await history.store.async_load()
+    assert "private-data" not in str((public, stored))
+    assert ("payload" in public) is enabled
+    assert ("payload" in stored["records"][0]) is enabled
+    if enabled:
+        assert public["payload"] == {"access_token": REDACTED, "soc": 41}
+
+
+async def test_capture_filters_nested_credentials_location_and_free_text():
+    src = {"data": [{"customerId": 12345, "deviceId": 12345, "position": {"latitude": 12.34},
+                     "location": {"soc": 42}, "vin": VIN, "phone": "555-0100",
+                     "accessToken": "private-data", "payload": '{"user":"private-data","soc":78}',
+                     "other": "private-data", "email": "test@example.invalid",
+                     "command": "getVehicleChargingMetrics", "stateOfCharge": "57",
+                     "result": "SUCCESS", "battery": 134, "request": 12345,
+                     "credential": {"status": "success"}, "gps": [12.34, 56.78], VIN: "private-data"}]}
+    result = redacted_payload(src)
+    assert result == redacted_payload(result)
+    fields = result["data"][0]
+    assert fields["payload"]["soc"] == 78 and fields["command"] == "getVehicleChargingMetrics"
+    assert fields["stateOfCharge"] == "57" and fields["result"] == "SUCCESS"
+    for name in ("customerId", "deviceId", "location", "vin", "phone", "accessToken", "email",
+                 "other", "battery", "request", "credential", "gps"):
+        assert fields[name] == REDACTED
+    for private in (VIN, "private-data", "test@example.invalid", "555-0100", "12.34", "12345"):
+        assert private not in str(result)
+
+
+async def test_capture_limits_and_malformed_values():
+    recursive = {}
+    recursive["loop"] = recursive
+    for src in (recursive, {"items": [{"status": "pending"}] * 1000},
+                {"a" * 40 + chr(65 + n): "getVehicleChargingMetrics" for n in range(26)}
+                | {"b" * 40 + chr(65 + n): "getVehicleChargingMetrics" for n in range(26)}):
+        result = redacted_payload(src)
+        assert TRUNCATED in str(result)
+        assert len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES
+    assert redacted_payload({"data": '{"bad": "private"', "soc": float("inf")}) == {
+        "data": REDACTED, "soc": REDACTED,
+    }
+    assert redacted_payload("private-data") is None
