@@ -96,9 +96,13 @@ python -m pytest --asyncio-mode=auto -q ha_tests
 
 The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
 
-Browser authentication adapts [hass-mychevrolet](https://github.com/babgvant/hass-mychevrolet) under its [MIT license](custom_components/chevy_on_demand/LICENSE). [OnStarJS](https://github.com/BigThunderSR/OnStarJS) provided a reference for vehicle requests.
-
 ### Publishing an update
 
 Change `version` in `custom_components/chevy_on_demand/manifest.json`, run the tests and check the validation workflow. Publish a GitHub release with the exact same version as the tag, for example `0.5.3`. Include any upgrade instructions in the release notes. Marketplace and HACS read the integration folder from the release source, so no ZIP asset is required.
 <!-- ha-marketplace:exclude-end -->
+
+## License and attribution
+
+The original code and documentation are available under the [MIT License](LICENSE). The Chevrolet name, logos and other third-party trademarks and artwork belong to their respective owners and are excluded from this grant. This project is unofficial.
+
+Browser authentication adapts [hass-mychevrolet](https://github.com/babgvant/hass-mychevrolet) under its [MIT license](custom_components/chevy_on_demand/LICENSE). [OnStarJS](https://github.com/BigThunderSR/OnStarJS) provided a reference for vehicle requests.
