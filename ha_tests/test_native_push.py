@@ -19,7 +19,8 @@ from custom_components.chevy_on_demand import (
 from custom_components.chevy_on_demand.gm_auth import GMAuth
 from custom_components.chevy_on_demand.http import CloudError
 from custom_components.chevy_on_demand.payload import (
-    CONF_SAVE_PAYLOADS, MAX_BYTES, REDACTED, TRUNCATED, redacted_payload,
+    CONF_SAVE_PAYLOADS, MAX_BYTES, MAX_ENCODED_CHARS, MAX_RESULTS_BYTES,
+    REDACTED, TRUNCATED, captured_payload,
 )
 from custom_components.chevy_on_demand.storage import account_key, history_store
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
@@ -401,7 +402,7 @@ async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
             return hass.states.get(entity).attributes
 
         source = {"data": {"type": "EV_COMMAND_RESPONSE", "vin": VIN, "requestId": "private-request",
-                           "results": '[{"status":"SUCCESS","soc":74,"token":"private-token"}]'},
+                           "token": "private-token", "results": '[{"status":"SUCCESS","soc":74,"odo":12000.5}]'},
                   "notification": {"body": "private-body", "title": "private-title"}}
         listener.callback(source, "first", None)
         assert not attributes()["payload_capture_enabled"]
@@ -415,7 +416,7 @@ async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
         assert "payload" not in original
         assert newest["payload"] == {
             "data": {"type": "EV_COMMAND_RESPONSE", "vin": REDACTED, "requestId": REDACTED,
-                     "results": [{"status": "SUCCESS", "soc": 74, "token": REDACTED}]},
+                     "token": REDACTED, "results": [{"status": "SUCCESS", "soc": 74, "odo": 12000.5}]},
             "notification": {"body": REDACTED, "title": REDACTED},
         }
         assert source["data"]["vin"] == VIN
@@ -458,9 +459,11 @@ async def test_silent_ev_response_history_and_reload(hass):
         data = {"eventCode": "EV_COMMAND_RESPONSE", "serviceCode": "SILENT_PUSH",
                 "moreInfo": "true", "vin": VIN, "messageId": "private-message"}
         listener.callback({"data": dict(data, silentContent='{"bad":')}, "bad", None)
-        result = {"soc": 71, "cstate": "ACTIVE", "cplug": "connected", "ravg": 248.5, "tcl": 80}
-        response = {"ref": "private-ref", "success": True,
-                    "results": [dict(result, lat=12.345, lng=67.89, token="private-token")]}
+        result = {"soc": 71, "cstate": "ACTIVE", "cplug": "connected", "ravg": 248.512347, "tcl": 80,
+                  "vehicleId": "sample-car", "lat": 12.345, "lng": 67.89, "origin": "TEST",
+                  "utc": "2026-01-01T00:00:00Z", "temp": -11.7, "odo": 12000, "lifecons": 25.07,
+                  "extraMetrics": {"bprecond": "inactive", "cmodeRate": 1, "cschedule": [{"start": "07:00"}]}}
+        response = {"ref": "private-ref", "success": True, "results": [result, {"extra": None}]}
         encoded = json.dumps(json.dumps(response))
         source = {"priority": "high", "data": dict(data, silentContent=encoded), "from": "private-sender"}
         listener.callback(source, "good", None)
@@ -468,11 +471,10 @@ async def test_silent_ev_response_history_and_reload(hass):
         assert prior["payload"]["data"]["silentContent"] == REDACTED
         assert newest["kind"] == "command_response" and newest["vehicle_match"] == "matched"
         assert newest["refresh_result"] == "not_applicable" and not newest["refresh_triggered"]
-        safe = {"ref": REDACTED, "success": True,
-                "results": [dict(result, lat=REDACTED, lng=REDACTED, token=REDACTED)]}
+        expected = dict(response, ref=REDACTED)
         assert newest["payload"] == {
             "priority": "high", "from": REDACTED,
-            "data": dict(data, vin=REDACTED, messageId=REDACTED, silentContent=safe),
+            "data": dict(data, vin=REDACTED, messageId=REDACTED, silentContent=expected),
         }
         assert source["data"]["silentContent"] == encoded
         assert len(events) == 2 and all("payload" not in event.data for event in events)
@@ -493,29 +495,79 @@ async def test_silent_failure_and_private_fields(layers):
     encoded = body
     for _ in range(layers):
         encoded = json.dumps(encoded)
-    result = redacted_payload({"silentContent": encoded, "moreInfo": False, "priority": "normal"})
+    result = captured_payload({"silentContent": encoded, "moreInfo": False, "priority": "normal"})
     assert result == {"silentContent": dict(body, message=REDACTED, ref=REDACTED, clientRequestId=REDACTED),
                       "moreInfo": False, "priority": "normal"}
-    assert result == redacted_payload(result)
+    assert result == captured_payload(result)
 
 
 async def test_silent_content_limits():
     for raw in (json.dumps(json.dumps(json.dumps({"success": True}))), "private-text",
                 json.dumps("private-text"), "true", None, "{" * 2000):
         src = {"silentContent": raw, "priority": "private-text", "serviceCode": "private-text"}
-        assert redacted_payload(src) == dict.fromkeys(src, REDACTED)
-    assert redacted_payload({"silentContent": "x" * 8193}) == {"silentContent": TRUNCATED}
+        assert captured_payload(src) == dict.fromkeys(src, REDACTED)
+    assert captured_payload({"silentContent": "x" * (MAX_ENCODED_CHARS + 1)}) == {"silentContent": TRUNCATED}
     extra = {"extra" * 9 + chr(65 + n) + suffix: "private-text" for n in range(26) for suffix in "abc"}
     raw = {"results": [dict(extra, soc=72, cstate="charging")], "success": True}
     src = {"data": {"silentContent": json.dumps(raw), "moreInfo": "true",
                     "serviceCode": "SILENT_PUSH", "eventCode": "EV_COMMAND_RESPONSE"}}
-    result = redacted_payload(src)
-    assert TRUNCATED in str(result) and "private-text" not in str(result)
-    assert len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES
+    result = captured_payload(src)
+    assert MAX_BYTES < len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES + MAX_RESULTS_BYTES
     assert result["data"]["serviceCode"] == "SILENT_PUSH" and result["data"]["moreInfo"] == "true"
     content = result["data"]["silentContent"]
-    assert content["success"] and content["results"][0]["soc"] == 72
-    assert result == redacted_payload(result)
+    assert content == raw
+    assert result == captured_payload(result)
+
+
+@pytest.mark.parametrize("kind", ["general.info", "charging.started", "unknown"])
+async def test_full_results_for_all_notification_types(hass, kind, caplog):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=True, read_on_charge=False)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        results = {"vehicleId": "sample-id", "note": "sample text", "unfamiliar-2": [0, False, None]}
+        data = {"notificationType": kind, "results": results, "lat": 12.345, "vin": VIN}
+        listener.callback({"data": data}, "sample", None)
+        row = entry.runtime_data.push.history.records[0].public()
+        captured = row["payload"]["data"]
+        assert captured["results"] == results
+        assert captured["lat"] == captured["vin"] == REDACTED
+        results["unfamiliar-2"].clear()
+        assert captured["results"]["unfamiliar-2"] == [0, False, None]
+        assert len(events) == 1 and "sample-id" not in str(events[0].data)
+        assert "sample-id" not in str([r.getMessage() for r in caplog.records
+                                       if r.name.startswith("custom_components.chevy_on_demand")])
+        await set_capture(hass, entry, False)
+        stored = await history_store(hass, entry).async_load()
+        assert "payload" not in stored["records"][0]
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_results_are_bounded_separately_from_the_envelope():
+    extra = {"a" * 45 + chr(65 + n) + suffix: "hidden" for n in range(26) for suffix in "ab"}
+    result = captured_payload(dict(extra, results=[{"raw field": "preserved"}]))
+    assert result["results"] == [{"raw field": "preserved"}]
+    assert TRUNCATED in str(result) and "hidden" not in str(result)
+    source = {"results": "text result", "data": {"results": ["x" * MAX_RESULTS_BYTES]},
+              "requestResults": "private-text", "res.ults": "private-text"}
+    assert captured_payload(source) == {"results": "text result", "data": {"results": TRUNCATED},
+                                        "requestResults": REDACTED, "res.ults": REDACTED}
+    assert captured_payload({"results": [REDACTED]}) == {"results": [REDACTED]}
+    assert captured_payload({"results": [{"invalid": 10**100}], "success": True}) == {
+        "results": TRUNCATED, "success": True,
+    }
+
+
+async def test_nested_results_keep_original_keys_and_values_on_restore():
+    results = [{"id": "sample", "message": "test detail", "ref": "example-ref",
+                "entries": [{"field #1": "α", "loc": {"gps": [0.001, -0.123456789]}}] * 150}]
+    body = {"success": True, "results": results}
+    encoded = json.dumps(json.dumps(body))
+    assert len(encoded) > 8192
+    source = {"data": {"silentContent": encoded, "ref": "sample-request"}, "results": {"other": 22}}
+    captured = captured_payload(source)
+    assert captured == {"data": {"silentContent": body, "ref": REDACTED}, "results": {"other": 22}}
+    assert captured_payload(json.loads(json.dumps(captured))) == captured
 
 
 async def test_capture_on_initial_setup_and_eviction(hass):
@@ -556,8 +608,8 @@ async def test_capture_filters_nested_credentials_location_and_free_text():
                      "command": "getVehicleChargingMetrics", "stateOfCharge": "57",
                      "result": "SUCCESS", "battery": 134, "request": 12345,
                      "credential": {"status": "success"}, "gps": [12.34, 56.78], VIN: "private-data"}]}
-    result = redacted_payload(src)
-    assert result == redacted_payload(result)
+    result = captured_payload(src)
+    assert result == captured_payload(result)
     fields = result["data"][0]
     assert fields["payload"]["soc"] == 78 and fields["command"] == "getVehicleChargingMetrics"
     assert fields["stateOfCharge"] == "57" and fields["result"] == "SUCCESS"
@@ -574,10 +626,10 @@ async def test_capture_limits_and_malformed_values():
     for src in (recursive, {"items": [{"status": "pending"}] * 1000},
                 {"a" * 40 + chr(65 + n): "getVehicleChargingMetrics" for n in range(26)}
                 | {"b" * 40 + chr(65 + n): "getVehicleChargingMetrics" for n in range(26)}):
-        result = redacted_payload(src)
+        result = captured_payload(src)
         assert TRUNCATED in str(result)
         assert len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES
-    assert redacted_payload({"data": '{"bad": "private"', "soc": float("inf")}) == {
+    assert captured_payload({"data": '{"bad": "private"', "soc": float("inf")}) == {
         "data": REDACTED, "soc": REDACTED,
     }
-    assert redacted_payload("private-data") is None
+    assert captured_payload("private-data") is None

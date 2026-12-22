@@ -9,7 +9,7 @@ import re
 from homeassistant.exceptions import HomeAssistantError
 
 from .notifications import EV_TYPES
-from .payload import redacted_payload
+from .payload import captured_payload
 from .storage import history_store
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ class Notification:
 
     @classmethod
     def restore(cls, data, *, save_payloads=False):
-        """Never expose arbitrary fields or free text from a malformed store."""
+        """Validate the summary and reapply capture rules to the stored payload."""
         if not isinstance(data, dict):
             return None
         try:
@@ -59,7 +59,7 @@ class Notification:
             saved = fields.pop("payload", None)
             item = cls(**fields)
             if save_payloads:
-                item.payload = redacted_payload(saved)
+                item.payload = captured_payload(saved)
             stamp = datetime.fromisoformat(item.received_at)
             if (stamp.tzinfo is None or stamp.isoformat() != item.received_at
                     or item.kind not in {"charging_hint", "command_response", "other"}
@@ -103,7 +103,7 @@ class NotificationHistory:
                     # Reapply current privacy rules after a restore or interrupted opt-out.
                     rewrite |= item is None or item.payload is None or row["payload"] != item.payload
             if rewrite:
-                await self._save_redacted_history()
+                await self._rewrite_history()
 
     async def async_set_capture(self, enabled: bool) -> None:
         """Apply the setting without restarting the listener or erasing summaries."""
@@ -116,15 +116,15 @@ class NotificationHistory:
         if self.notify:
             self.notify()
         if not enabled:
-            await self._save_redacted_history()
+            await self._rewrite_history()
 
-    async def _save_redacted_history(self):
+    async def _rewrite_history(self):
         # Replace any queued write immediately, including one created just before opt-out.
         self._changed = True
         try:
             await self.store.async_save(self._snapshot())
         except (HomeAssistantError, OSError, ValueError):
-            _LOGGER.warning("Unable to rewrite Chevrolet history after redaction")
+            _LOGGER.warning("Unable to rewrite Chevrolet history after a capture change")
             self._publish()
 
     def _snapshot(self):
@@ -140,7 +140,7 @@ class NotificationHistory:
 
     def add(self, item, payload=None):
         if not self._closed:
-            item.payload = redacted_payload(payload) if self.save_payloads else None
+            item.payload = captured_payload(payload) if self.save_payloads else None
             self.records.appendleft(item)
             self._publish()
 

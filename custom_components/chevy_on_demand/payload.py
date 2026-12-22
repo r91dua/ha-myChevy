@@ -1,7 +1,9 @@
-"""Bounded, redacted copies of decoded push data for opt-in troubleshooting."""
+"""Capture complete notification results inside a filtered push envelope."""
 
 import json
 import re
+
+import orjson
 
 from .notifications import EV_TYPES
 from .vehicle import CHARGE_STATES, COMMAND_LABELS, COMMAND_NAMES, PLUG_STATES
@@ -10,9 +12,10 @@ CONF_SAVE_PAYLOADS = "save_notification_payloads"
 REDACTED = "[redacted]"
 TRUNCATED = "[truncated]"
 MAX_BYTES = 2048
+MAX_RESULTS_BYTES = 16 * 1024
+MAX_ENCODED_CHARS = 2 * MAX_RESULTS_BYTES
 
-# Preserve the field layout, but only retain values from known diagnostic
-# vocabularies. New GM fields can contain arbitrary personal or account data.
+# Outside results, retain values only from known diagnostic vocabularies.
 _FIELD = re.compile(r"[a-zA-Z_][a-zA-Z_.-]{0,47}")
 _PRIVATE = re.compile(
     r"vin|account|address|auth|cookie|credential|customer|device|email|identity|private|"
@@ -29,8 +32,8 @@ _NUMERIC = _PERCENT | _NUMBER | _CODES
 # Visit the envelope and useful EV fields before optional data can exhaust the
 # capture budget. Preserve the order of results, especially the first record.
 _ORDER = {name: i for i, name in enumerate((
-    "priority", "data", "eventCode", "serviceCode", "moreInfo", "silentContent",
-    "success", "error", "command", "status", "results", "soc", "cstate", "cplug",
+    "results", "priority", "data", "eventCode", "serviceCode", "moreInfo", "silentContent",
+    "success", "error", "command", "status", "soc", "cstate", "cplug",
     "tcl", "ravg", "kwh", "cmode", "ign",
 ))}
 
@@ -86,7 +89,7 @@ def _silent_content(value: object):
     for _ in range(2):
         if not isinstance(value, str):
             break
-        if len(value) > 8192:
+        if len(value) > MAX_ENCODED_CHARS:
             return TRUNCATED
         try:
             value = json.loads(value)
@@ -108,17 +111,33 @@ def _bounded(result: dict) -> dict:
             container = child
             key = next(reversed(child)) if isinstance(child, dict) else -1
         container.pop(key)
-    return result | marker
+    result.update(marker)
+    return result
 
 
-def redacted_payload(payload: object) -> dict | None:
-    """Copy only safe JSON data. Never mutate the original or return it on error."""
+def _encode_results(value: object) -> bytes:
+    """Accept JSON containers sent as FCM strings as well as native results."""
+    if isinstance(value, str) and len(value) <= MAX_ENCODED_CHARS and value.lstrip().startswith(("{", "[")):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            # A text result is itself a valid value.
+            pass
+    return orjson.dumps(value)
+
+
+def captured_payload(payload: object) -> dict | None:
+    """Copy results for every event type. Filter the surrounding envelope."""
     if not isinstance(payload, dict):
         return None
     remaining = 64
+    results_budget = MAX_RESULTS_BYTES
+    # Keep results out of the envelope's node, depth and byte limits. Each
+    # reserved slot is replaced with a detached copy only if it fits in full.
+    slots: list[tuple[dict, str, bytes]] = []
 
     def visit(value, name, depth):
-        nonlocal remaining
+        nonlocal remaining, results_budget
         remaining -= 1
         if depth > 6 or value == TRUNCATED:
             return TRUNCATED
@@ -132,7 +151,7 @@ def redacted_payload(payload: object) -> dict | None:
             value = _silent_content(value)
             if not isinstance(value, dict):
                 return value
-        elif isinstance(value, str) and len(value) <= 8192 and value.lstrip().startswith(("{", "[")):
+        elif isinstance(value, str) and len(value) <= MAX_ENCODED_CHARS and value.lstrip().startswith(("{", "[")):
             try:
                 value = json.loads(value)
             except (ValueError, RecursionError):
@@ -145,6 +164,18 @@ def redacted_payload(payload: object) -> dict | None:
                     break
                 if not isinstance(key, str) or not _FIELD.fullmatch(key):
                     result["_redacted"] = REDACTED
+                    continue
+                # Match the field itself, never lookalikes such as "requestResults".
+                if key.lower() == "results":
+                    remaining -= 1
+                    result[key] = TRUNCATED
+                    try:
+                        encoded = _encode_results(value[key])
+                    except (TypeError, ValueError, RecursionError):
+                        continue
+                    if len(encoded) <= results_budget:
+                        slots.append((result, key, encoded))
+                        results_budget -= len(encoded)
                     continue
                 result[key] = visit(value[key], _normalized(key), depth + 1)
             return result
@@ -159,6 +190,10 @@ def redacted_payload(payload: object) -> dict | None:
         return _scalar(name, value)
 
     try:
-        return _bounded(visit(payload, "", 0))
+        envelope = _bounded(visit(payload, "", 0))
+        for parent, key, encoded in slots:
+            if key in parent:
+                parent[key] = orjson.loads(encoded)
+        return envelope
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None

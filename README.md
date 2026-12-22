@@ -67,7 +67,9 @@ With push enabled, the integration registers its own receiver in the background 
 
 ### Inspect a notification payload
 
-**Save redacted notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, turn on the setting and submit. Check that push is enabled. You can also choose this option during initial setup.
+**Privacy change in 0.5.7.** If you already enabled payload capture, new messages now include the full contents of `results` for every notification type. Anyone who can view the sensor can see these values, including precise coordinates, vehicle IDs and any sensitive text GM includes. Turn capture off before updating if you do not want this data saved.
+
+**Save notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, enable push and payload capture, and submit. You can also choose this option during initial setup.
 
 Open the vehicle's **Diagnostic → Notification history → Details** and expand `notifications`. The newest alert is first. Confirm `payload_capture_enabled` is true. Only new, successfully decoded notifications get a `payload` field. For example, a command response might contain the following illustrative data.
 
@@ -92,7 +94,7 @@ For an EV command response, look under `payload.data.silentContent`. The integra
 
 The `moreInfo` flag is saved for inspection. It does not trigger a lookup. Capturing a command response only updates diagnostics. The integration does not use it to overwrite vehicle sensors or confirm a specific command. Updating cannot recover previously redacted fields.
 
-The integration retains the field structure, recognized commands and statuses, and selected readings such as state of charge. It masks identifiers, credentials, coordinates, arbitrary text and unrecognized values. Large or deeply nested data may show `[truncated]`. Each redacted copy is limited to 2 KiB. Anyone with access to this sensor can see these details.
+The integration keeps all fields inside `results`, including nested metrics and readings with additional decimal places. Outside `results`, the usual filters still mask VINs, sender IDs, request references and unrecognized values. Each message allows 16 KiB total for results and 2 KiB for the surrounding data. A result that cannot fit or be serialized shows `[truncated]`. Very deep or large messages may also be truncated.
 
 Payloads follow the same 50-entry limit and survive restarts. **Turn the setting off to erase saved payloads while keeping the summaries.** Pausing push alone keeps them. Previous backups or external copies may remain. This setting does not change polling, alert-triggered reads or the contents of `chevy_push_received`.
 
