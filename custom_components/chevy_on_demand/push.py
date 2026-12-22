@@ -14,6 +14,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .ev_push import ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
 from .notification_history import Notification, NotificationHistory
@@ -63,6 +64,8 @@ class PushManager:
         )
         self.attributes = {"registration": "disabled", "messages": 0, "discarded_messages": 0}
         self.connected = False
+        self.disconnected = asyncio.Event()
+        self.disconnected.set()
         self.entity_id = None
         self.notify = None
         self.task = None
@@ -70,10 +73,15 @@ class PushManager:
         self._next_read = 0.0
         self._lock = asyncio.Lock()
         self._enabled = False
+        self._updates: set[asyncio.Task] = set()
 
     def _state(self, status, connected=False):
         self.attributes["registration"] = status
         self.connected = connected
+        if connected:
+            self.disconnected.clear()
+        else:
+            self.disconnected.set()
         if self.notify:
             self.notify()
 
@@ -91,6 +99,8 @@ class PushManager:
                     await self.task
             self.task = None
             if not enabled:
+                if self._updates:
+                    await asyncio.gather(*self._updates, return_exceptions=True)
                 self._state("disabled")
                 return
             self.task = self.entry.async_create_background_task(
@@ -238,7 +248,8 @@ class PushManager:
             self._seen.append(fingerprint)
         kind, match = classify(payload, self.vehicle)
         alert = notification_type(payload)
-        stamp = dt_util.utcnow().isoformat()
+        now = dt_util.utcnow()
+        stamp = now.isoformat()
         item = Notification(stamp, kind, alert, match, self._refresh_plan(kind, match), fingerprint)
         self.history.add(item, payload)
         self.attributes.update(messages=self.attributes["messages"] + 1, last_kind=kind, vehicle_match=match,
@@ -247,9 +258,30 @@ class PushManager:
             self.notify()
         self.hass.bus.async_fire(EVENT, {"kind": kind, "vehicle_match": match, "alert_type": alert,
                                          "entity_id": self.entity_id, "config_entry_id": self.entry.entry_id})
+        # Read the original delivery only. History may be disabled or filtered.
+        if (self._enabled and not self.hass.is_stopping and self.coordinator.is_electric is not False
+                and kind == "command_response" and match == "matched"):
+            vin = self.coordinator.vin
+            reply = ev_response(payload, vin, self.coordinator.client.known_ev_id(vin), now)
+            if reply and reply.ref:
+                self.coordinator.confirm_push(reply)
+            if reply and reply.fields is not None:
+                task = self.entry.async_create_task(
+                    self.hass, self._apply_telemetry(item, reply.fields), "Chevrolet EV push update"
+                )
+                self._updates.add(task)
+                task.add_done_callback(self._updates.discard)
         if item.refresh_result == "pending":
             self._next_read = monotonic() + 60
             self.entry.async_create_task(self.hass, self._read_stored(item), "Chevrolet alert data read")
+
+    async def _apply_telemetry(self, item, fields):
+        try:
+            result = await self.coordinator.async_apply_ev_push(fields, item.received_at)
+        except (HomeAssistantError, OSError, ValueError, CloudError):
+            _LOGGER.warning("Unable to apply Chevrolet EV telemetry")
+            result = "failed"
+        self.history.finish_telemetry(item, result)
 
     async def _read_stored(self, item):
         outcome = "failed"

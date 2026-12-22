@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -10,11 +11,14 @@ from uuid import uuid4
 import pytest
 from firebase_messaging.proto.mcs_pb2 import DataMessageStanza
 from homeassistant import config_entries
+from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_system import METRIC_SYSTEM
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
 
 from custom_components.chevy_on_demand import (
-    CONFIG_ENTRY_MINOR_VERSION, DOMAIN, google_receiver, push, push_api, token_store,
+    CONFIG_ENTRY_MINOR_VERSION, DOMAIN, EV_REFRESH_STATUS, google_receiver, push, push_api, token_store,
 )
 from custom_components.chevy_on_demand.gm_auth import GMAuth
 from custom_components.chevy_on_demand.http import CloudError
@@ -22,9 +26,11 @@ from custom_components.chevy_on_demand.payload import (
     CONF_SAVE_PAYLOADS, MAX_BYTES, MAX_ENCODED_CHARS, MAX_RESULTS_BYTES,
     REDACTED, TRUNCATED, captured_payload,
 )
-from custom_components.chevy_on_demand.storage import account_key, history_store
+from custom_components.chevy_on_demand.storage import account_key, history_store, snapshot_store
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
-from custom_components.chevy_on_demand.vehicle import ControlSupport, Metrics, Vehicle, VehicleClient
+from custom_components.chevy_on_demand.vehicle import (
+    Command, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
+)
 
 pytestmark = [pytest.mark.usefixtures("enable_custom_integrations"), pytest.mark.asyncio]
 VIN = "1GC00000000001234"
@@ -40,7 +46,7 @@ def mock_bluetooth_adapters():
 
 
 @contextmanager
-def network():
+def network(*, expected_commands=0):
     clients = asyncio.Queue()
 
     async def listen(client):
@@ -69,7 +75,7 @@ def network():
     ):
         yield SimpleNamespace(clients=clients, google=google, register=register, unregister=unregister,
                               lookup=lookup, reads=reads, commands=commands)
-        commands.assert_not_awaited()
+        assert commands.await_count == expected_commands
 
 
 async def login(hass, **options):
@@ -633,3 +639,287 @@ async def test_capture_limits_and_malformed_values():
         "data": REDACTED, "soc": REDACTED,
     }
     assert captured_payload("private-data") is None
+
+
+def ev_delivery(record=None, *, ref="sample-query", success=True, vin=VIN):
+    content = {"success": success, "ref": ref}
+    if record is not None:
+        content["results"] = [record]
+    return {"data": {"vin": vin, "eventCode": "EV_COMMAND_RESPONSE", "serviceCode": "SILENT_PUSH",
+                     "silentContent": json.dumps(json.dumps(content))}}
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_direct_ev_push_updates_entities_and_persists_without_extra_reads(hass, capture):
+    hass.config.units = METRIC_SYSTEM
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=capture, read_on_charge=False)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        health = coordinator.data.health
+        health.readings.update(odometer=777, lifetime_energy_used=70, tire_left_front=235)
+        previous = dict(coordinator.data.fetched_at)
+        now = dt_util.utcnow()
+        record = {"vehicleId": "test-car", "ts": now.isoformat(), "utc": int(now.timestamp() * 1000),
+                  "lat": 12.345, "lng": -23.456, "gpsutc": int(now.timestamp()) - 5,
+                  "soc": 74.5, "cstate": "ACTIVE", "cplug": "connected", "tcl": 85,
+                  "ravg": 274.987654, "kwh": 42.3, "odo": 789.6, "lifekwh": 100.5, "ign": "OFF",
+                  "tripodo": 11.5, "meterkwh": 119.2, "extraMetrics": {"bprecond": "INACTIVE", "unknown": "private-extra"}}
+
+        def state(suffix, platform="sensor"):
+            entity = er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{VIN}_{suffix}")
+            return hass.states.get(entity)
+
+        listener.callback(ev_delivery(record), "delivery", None)
+        await hass.async_block_till_done()
+        for key, expected in (("battery", 74.5), ("range_km", 274.987654), ("charge_limit", 85),
+                              ("battery_capacity", 42.3), ("odometer", 789.6), ("lifetime_energy_used", 100.5),
+                              ("ev_trip_odometer", 11.5), ("charging_meter", 119.2)):
+            assert float(state(key).state) == pytest.approx(expected)
+            assert state(key).attributes["source"] == "push"
+        assert state("charge_state").state == "charging"
+        assert state("plug_status").state == "connected"
+        assert state("ignition").state == "off"
+        assert state("ev_details").attributes["bprecond"] == "INACTIVE"
+        gps = state("last_reported_location", "device_tracker").attributes
+        assert (gps["latitude"], gps["longitude"]) == (12.345, -23.456)
+        assert coordinator.data.health is health
+        assert coordinator.data.fetched_at["health"] == previous["health"]
+        assert coordinator.data.fetched_at["controls"] == previous["controls"]
+        assert coordinator.update_interval is None
+        assert len(events) == 1 and "payload" not in events[0].data and "test-car" not in str(events[0].data)
+        row = state("notification_history").attributes["notifications"][0]
+        assert row["telemetry_result"] == "applied" and not row["refresh_triggered"]
+        assert ("payload" in row) is capture
+        assert state("notification_history").attributes["payload_capture_enabled"] is capture
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        assert float(state("battery").state) == 74.5 and state("battery").attributes["cached"]
+        assert state("last_reported_location", "device_tracker").attributes["latitude"] == 12.345
+        saved = await history_store(hass, entry).async_load()
+        assert ("payload" in saved["records"][0]) is capture
+        if not capture:
+            assert "private-extra" not in str(saved) and "12.345" not in str(saved)
+        cached = await snapshot_store(hass, entry.entry_id).async_load()
+        assert "private-extra" not in str(cached) and "sample-query" not in str(cached)
+        assert "test-car" not in str(cached)
+        listener.callback(ev_delivery(record), "delivery", None)
+        listener.callback(ev_delivery(dict(record, soc=3)), "duplicate", None)
+        listener.callback(ev_delivery(dict(record, soc=4, utc=record["utc"] - 2000)), "stale", None)
+        await hass.async_block_till_done()
+        assert float(state("battery").state) == 74.5
+        rows = state("notification_history").attributes["notifications"]
+        assert [row["telemetry_result"] for row in rows] == ["stale", "duplicate", "applied"]
+        listener.callback(ev_delivery({"vehicleId": "test-car", "soc": 76, "utc": record["utc"] + 2000,
+                                       "lat": 11, "lng": 22, "gpsutc": record["gpsutc"] - 10}), "new", None)
+        await hass.async_block_till_done()
+        assert float(state("battery").state) == 76
+        assert state("charge_state").state == "charging"
+        assert state("last_reported_location", "device_tracker").attributes["latitude"] == 12.345
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_invalid_or_foreign_push_cannot_change_sensors(hass):
+    with network() as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        coordinator.client._ev_sessions[VIN] = ("fixture", "test-car", 0)
+        now = dt_util.utcnow()
+        record = {"vehicleId": "test-car", "soc": 83, "ts": now.isoformat()}
+        wrong_service = ev_delivery(record)
+        wrong_service["data"]["serviceCode"] = "other"
+        malformed = ev_delivery(record)
+        malformed["data"]["silentContent"] = "{"
+        for i, message in enumerate((
+            wrong_service, malformed, ev_delivery(record, vin="1GC00000000009999"),
+            ev_delivery(dict(record, vehicleId="other")), ev_delivery(record, success=False),
+            ev_delivery(record, success="true"), ev_delivery(dict(record, soc=101)),
+            ev_delivery(dict(record, soc=True)), ev_delivery(dict(record, ts="bad")),
+            ev_delivery(dict(record, ts=(now + timedelta(days=1)).isoformat())),
+            ev_delivery({"vehicleId": "test-car", "ts": now.isoformat()}),
+        )):
+            listener.callback(message, f"bad-{i}", None)
+        await hass.async_block_till_done()
+        assert coordinator.data.metrics.battery == 65
+        assert coordinator.push.connected
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize("success", [True, False])
+async def test_only_matching_ref_can_finish_pending_control_without_capture(hass, early, success):
+    with network(expected_commands=1) as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        coordinator.data.capability.controls[Command.SET_LIMIT] = "eligible"
+
+        async def send(*args):
+            if early:
+                listener.callback(ev_delivery(ref="matching", success=success), "early", None)
+            return CommandReceipt(request_id="matching")
+
+        net.commands.side_effect = send
+        if early and not success:
+            with pytest.raises(HomeAssistantError, match="failed"):
+                await coordinator.async_send(Command.SET_LIMIT, 80)
+        else:
+            await coordinator.async_send(Command.SET_LIMIT, 80)
+        net.commands.assert_awaited_once()
+        if not early:
+            listener.callback(ev_delivery(ref="unrelated"), "unrelated", None)
+            listener.callback(ev_delivery(ref="matching", vin="1GC00000000009999"), "foreign", None)
+            assert "unconfirmed" in coordinator.command_result
+            listener.callback(ev_delivery(ref="matching", success=success), "matched", None)
+        listener.callback(ev_delivery(ref="matching", success=not success), "replayed", None)
+        status = CommandStatus.COMPLETED if success else CommandStatus.FAILED
+        assert coordinator.command_result == f"Set charge limit: {status}"
+        assert "matching" not in str([r.stored() for r in coordinator.push.history.records])
+        assert not coordinator.push.history.save_payloads
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+async def test_newer_push_wins_while_http_is_in_flight(hass, refresh):
+    with network() as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        now = dt_util.utcnow()
+
+        async def delayed_http(vin, **kwargs):
+            record = {"vehicleId": "test-car", "ts": now.isoformat(), "soc": 81}
+            listener.callback(ev_delivery(record, ref=kwargs.get("request_id", "other")), "during-http", None)
+            await asyncio.gather(*coordinator.push._updates)
+            assert coordinator.data.metrics.battery == 81
+            if refresh:
+                assert coordinator.refresh_results[EV_REFRESH_STATUS].status == "Completed"
+            return Metrics.from_record({"soc": 18, "ts": (now - timedelta(minutes=2)).isoformat()})
+
+        net.reads.side_effect = delayed_http
+        if refresh:
+            await coordinator.async_refresh_ev_now()
+        else:
+            await coordinator.async_read_now()
+        assert coordinator.data.metrics.battery == 81
+        saved = await snapshot_store(hass, entry.entry_id).async_load()
+        assert saved["charging"]["soc"] == 81
+        assert net.reads.await_count == 2
+
+
+async def test_matching_push_completes_ev_refresh_when_http_times_out(hass):
+    with network() as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+
+        async def refresh(vin, *, refresh, request_id):
+            assert refresh and request_id
+            record = {"vehicleId": "test-car", "ts": dt_util.utcnow().isoformat(), "soc": 67}
+            listener.callback(ev_delivery(record, ref=request_id), "push-result", None)
+            raise CloudError(reason="transport")
+
+        net.reads.side_effect = refresh
+        await coordinator.async_refresh_ev_now()
+        await hass.async_block_till_done()
+        assert coordinator.refresh_results[EV_REFRESH_STATUS].status == "Completed"
+        assert coordinator.data.metrics.battery == 67
+        assert coordinator.push.history.records[0].payload is None
+        assert net.reads.await_count == 2
+
+
+async def test_vehicle_control_receipt_uses_sent_reference_and_no_status_request():
+    auth = SimpleNamespace(access_token=AsyncMock(return_value="fixture"), device_id="test-device",
+                           session=object(), authorized_vins=[VIN])
+    client = VehicleClient(auth)
+    with (
+        patch.object(client, "capabilities", AsyncMock(return_value=ControlSupport({Command.SET_LIMIT: "eligible"}))),
+        patch.object(client, "_ev_session", AsyncMock(return_value=("fixture", "test-car"))),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(return_value={})) as post,
+    ):
+        receipt = await client.send(VIN, Command.SET_LIMIT, 85)
+        post.assert_awaited_once()
+        assert receipt.request_id == post.await_args.kwargs["data"]["clientRequestId"]
+        assert receipt.status == CommandStatus.SUBMITTED
+
+
+async def test_pending_command_only_checks_status_while_disconnected(hass):
+    checked = asyncio.Event()
+
+    async def pending(*args, can_check):
+        assert can_check()
+        checked.set()
+        return CommandStatus.IN_PROGRESS
+
+    with (
+        network(expected_commands=1) as net,
+        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0.01),
+        patch.object(VehicleClient, "command_status", AsyncMock(side_effect=pending)) as status,
+    ):
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        coordinator.data.capability.controls[Command.LOCK] = "eligible"
+        net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "expected", "https://example.invalid")
+        assert coordinator.push.connected
+        await coordinator.async_send(Command.LOCK)
+        await asyncio.sleep(0.04)
+        status.assert_not_awaited()
+        deadline = coordinator._pending_command[2]
+
+        # Disconnected at the time of the tick, connected before the lock opens.
+        async with coordinator._request:
+            coordinator.push._state("reconnecting")
+            await asyncio.sleep(0.04)
+            coordinator.push._state("registered", True)
+        await asyncio.sleep(0.03)
+        status.assert_not_awaited()
+
+        coordinator.push._state("reconnecting")
+        await asyncio.wait_for(checked.wait(), 1)
+        coordinator.push._state("registered", True)
+        await asyncio.sleep(0.04)
+        status.assert_awaited_once_with(VIN, net.commands.return_value, can_check=coordinator.push.disconnected.is_set)
+        assert coordinator._pending_command[2] == deadline
+        listener.callback(ev_delivery(ref="wrong-request"), "wrong", None)
+        assert "in progress" in coordinator.command_result
+        listener.callback(ev_delivery(ref="expected"), "confirmed", None)
+        assert coordinator.command_result == "Lock doors: completed (GM reported)"
+        coordinator.push._state("reconnecting")
+        await asyncio.sleep(0.03)
+        status.assert_awaited_once()
+        assert coordinator._command_monitor is None
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_connected_timeout_never_polls_and_ignores_late_confirmation(hass):
+    with (
+        network(expected_commands=1) as net,
+        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0.01),
+        patch("custom_components.chevy_on_demand.COMMAND_STATUS_TIMEOUT", 0.06),
+        patch.object(VehicleClient, "command_status", AsyncMock()) as status,
+    ):
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        coordinator.data.capability.controls[Command.LOCK] = "eligible"
+        net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "expected", "https://example.invalid")
+        await coordinator.async_send(Command.LOCK)
+        await asyncio.wait_for(coordinator._command_monitor, 1)
+        listener.callback(ev_delivery(ref="expected"), "late", None)
+        assert "completion unconfirmed" in coordinator.command_result
+        status.assert_not_awaited()
+        assert not coordinator.push.history.save_payloads
+
+
+async def test_reconnect_during_token_renewal_skips_the_status_get():
+    client = VehicleClient(SimpleNamespace(session=object()))
+    receipt = CommandReceipt(CommandStatus.IN_PROGRESS, "example", "https://example.invalid")
+    with (
+        patch.object(client, "_vehicle_token", AsyncMock(return_value="fixture")),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock()) as request,
+    ):
+        assert await client.command_status(VIN, receipt, can_check=lambda: False) == CommandStatus.IN_PROGRESS
+        request.assert_not_awaited()

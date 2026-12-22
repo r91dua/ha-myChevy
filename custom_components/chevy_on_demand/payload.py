@@ -84,7 +84,7 @@ def _scalar(name: str, value: object):
     return REDACTED
 
 
-def _silent_content(value: object):
+def decode_silent_content(value: object):
     """Decode at most two JSON layers, including an escaped JSON object."""
     for _ in range(2):
         if not isinstance(value, str):
@@ -148,7 +148,7 @@ def captured_payload(payload: object) -> dict | None:
         if isinstance(value, str) and value == REDACTED:
             return REDACTED
         if name == "silentcontent":
-            value = _silent_content(value)
+            value = decode_silent_content(value)
             if not isinstance(value, dict):
                 return value
         elif isinstance(value, str) and len(value) <= MAX_ENCODED_CHARS and value.lstrip().startswith(("{", "[")):

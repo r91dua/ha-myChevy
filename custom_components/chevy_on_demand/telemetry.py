@@ -60,13 +60,23 @@ def scalar(value: Any) -> Scalar | None:
         return result if 0 < len(result) <= 128 and result.isprintable() else None
     if isinstance(value, bool):
         return value
+    if isinstance(value, int) and not -(2**63) <= value < 2**64:
+        return None
     if isinstance(value, (int, float)) and number(value) is not None:
         return value
     return None
 
 
 def ev_extras(record: Mapping[str, Any]) -> dict[str, Scalar]:
-    return {key: value for key in EV_FIELDS if (value := scalar(record.get(key))) is not None}
+    fields = {key: value for key in EV_FIELDS if (value := scalar(record.get(key))) is not None}
+    # Store only named scalar metrics, whether nested in GM's delivery or
+    # flattened in the local snapshot. Never copy the entire results object.
+    extra = record.get("extraMetrics")
+    source = extra if isinstance(extra, Mapping) else record
+    for key in ("bprecond", "cmodeRate", "cschedule", "creduction"):
+        if (value := scalar(source.get(key))) is not None:
+            fields[key] = value
+    return fields
 
 
 def coordinates(record: Mapping[str, Any]) -> tuple[float, float] | None:

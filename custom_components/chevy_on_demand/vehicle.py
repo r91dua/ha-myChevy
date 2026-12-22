@@ -1,6 +1,6 @@
 """GM account discovery, cached vehicle readings and explicit commands."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from secrets import token_hex
@@ -363,6 +363,11 @@ class VehicleClient:
         self.auth = auth
         self._ev_sessions: dict[str, tuple[str, str, float]] = {}
 
+    def known_ev_id(self, vin: str) -> str | None:
+        """Check an incoming vehicle ID without opening a session or making a request."""
+        session = self._ev_sessions.get(vin)
+        return session[1] if session else None
+
     async def vehicles(self) -> list[Vehicle]:
         mobile_token = await self.auth.access_token()
         try:
@@ -489,7 +494,7 @@ class VehicleClient:
         self._ev_sessions[vin] = token, vehicle_id, monotonic() + 1800
         return token, vehicle_id
 
-    async def metrics(self, vin: str, *, refresh: bool = False) -> Metrics:
+    async def metrics(self, vin: str, *, refresh: bool = False, request_id: str | None = None) -> Metrics:
         mobile_token = await self._vehicle_token(vin)
         try:
             ev_token, vehicle_id = await self._ev_session(mobile_token, vin)
@@ -501,7 +506,7 @@ class VehicleClient:
                     "data": {
                         "vehicleId": vehicle_id,
                         "refreshTrigger": "pull_to_refresh",
-                        "clientRequestId": str(uuid4()),
+                        "clientRequestId": request_id or str(uuid4()),
                         "clientDeviceId": self.auth.device_id,
                     },
                     "timeout_seconds": 60,
@@ -571,7 +576,7 @@ class VehicleClient:
                 if err.status in (401, 403):
                     self._ev_sessions.pop(vin, None)
                 raise
-            receipt = CommandReceipt()
+            receipt = CommandReceipt(request_id=body["clientRequestId"])
         else:
             action = COMMAND_NAMES[command][0]
             body = None
@@ -596,10 +601,15 @@ class VehicleClient:
             raise CloudError(stage="ev_command" if is_charging_command else "vehicle_command", reason="command_response_error")
         return receipt
 
-    async def command_status(self, vin: str, receipt: CommandReceipt) -> CommandStatus:
+    async def command_status(
+        self, vin: str, receipt: CommandReceipt, *, can_check: Callable[[], bool] | None = None,
+    ) -> CommandStatus:
         if not receipt.status_url or not receipt.request_id:
             return CommandStatus.SUBMITTED
         token = await self._vehicle_token(vin)
+        # Token renewal may have yielded long enough for push to reconnect.
+        if can_check is not None and not can_check():
+            return CommandStatus.IN_PROGRESS
         response = await request_json(
             self.auth.session, "GET", receipt.status_url, GM_HOST,
             headers={**self._mobile_headers(token), "push-request": "allow"},

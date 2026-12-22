@@ -298,7 +298,8 @@ async def test_configure_discover_and_refresh(hass: HomeAssistant, electric: boo
         if electric:
             read.side_effect = [metrics]
             await hass.services.async_call("button", "press", {"entity_id": ev_refresh_button}, blocking=True)
-            read.assert_awaited_with(TEST_VIN, refresh=True)
+            read.assert_awaited_with(TEST_VIN, refresh=True, request_id=read.await_args.kwargs["request_id"])
+            assert read.await_args.kwargs["request_id"]
             assert hass.states.get(ev_status).state == "Completed"
             assert health.await_count == capabilities.await_count == 2
             ignition = hass.states.get(ignition_id)
@@ -827,9 +828,9 @@ async def test_command_blocks_unimplemented_catalog_routes(command, name, link, 
     ("CANCELLED", "canceled (GM reported)"),
     ("PARTIAL_SUCCESS", "partially completed (GM reported)"),
     (CloudError(429, retry_after=120), "status unavailable (GM HTTP 429)"),
-    (None, "timed out waiting for GM confirmation"),
+    (None, "timed out, completion unconfirmed"),
 ])
-async def test_tracks_pending_command_with_vehicle_polling_off(hass: HomeAssistant, final_status, expected: str) -> None:
+async def test_disconnected_push_uses_bounded_command_fallback(hass: HomeAssistant, final_status, expected: str) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
         data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},

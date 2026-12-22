@@ -13,7 +13,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Feature | Evidence and limitations |
 | --- | --- |
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
-| Direct push | A registered receiver connected to Google, appeared in GM preferences and reconnected after a reload. Actual delivery of a charging alert and simultaneous delivery to a phone are still unverified. |
+| Direct push | The test Equinox EV received a successful EV refresh response containing telemetry. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
@@ -53,8 +53,16 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 
 - **First setup** reads the vehicle once. After a restart, HA restores the last saved readings. Check **Vehicle data status** and the time of the reading.
 - **Read vehicle data** fetches GM's stored readings, health and command eligibility. **Refresh EV telemetry** explicitly requests a newer EV snapshot from the vehicle. Health and eligibility keep their previous values until the next normal read.
-- **Polling interval** in whole minutes controls scheduled reads. Zero disables the schedule. Setup, manual actions, push registration, alert-triggered reads and command status checks can still use the network. Frequent reads may trigger rate limits.
-- **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Alerts without a matching vehicle are skipped. A push by itself cannot set an accurate charge percentage.
+- **Polling interval** in whole minutes controls scheduled reads. Zero disables the schedule. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
+- **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Turn this off if you want to avoid these reads. EV telemetry in a command response is handled separately.
+
+### Update EV sensors from push
+
+With push enabled, a successful `EV_COMMAND_RESPONSE` silent push can update the existing EV sensors and GPS tracker without another request. **Save notification payloads can stay off.** The integration checks the selected VIN, checks the EV session's vehicle ID when available, and requires one result with a valid charge percentage and measurement time. It ignores duplicate and older measurements. Old notifications are never replayed.
+
+Look for `telemetry_result` on a new **Notification history** entry. `applied` means HA used the push, `duplicate` means it already had that measurement time, and `stale` means the reading was older. The regular HTTP reply may win the race. `refresh_triggered: false` means no extra API read was triggered. A sensor updated by push shows `source: push`. The EV telemetry details sensor also exposes supported extra metrics such as `bprecond` when supplied.
+
+To test, leave push enabled, disable payload capture if desired and press **Refresh EV telemetry** once. Compare the new history entry and battery reading. GM may send data only in response to a request. This feature does not guarantee a continuous feed or provide door lock and window states.
 
 ### Check push and notification history
 
@@ -92,7 +100,7 @@ Open the vehicle's **Diagnostic → Notification history → Details** and expan
 
 For an EV command response, look under `payload.data.silentContent`. The integration decodes up to two layers of JSON. When `success` is true, the first result may include charge percentage (`soc`), charging state (`cstate`) and plug status (`cplug`). A failure may include an error code. GM may omit the command name or any of these readings.
 
-The `moreInfo` flag is saved for inspection. It does not trigger a lookup. Capturing a command response only updates diagnostics. The integration does not use it to overwrite vehicle sensors or confirm a specific command. Updating cannot recover previously redacted fields.
+The `moreInfo` flag does not trigger a lookup. Sensor updates and command confirmations use the incoming delivery before any history filtering. Updating cannot recover previously redacted fields.
 
 The integration keeps all fields inside `results`, including nested metrics and readings with additional decimal places. Outside `results`, the usual filters still mask VINs, sender IDs, request references and unrecognized values. Each message allows 16 KiB total for results and 2 KiB for the surrounding data. A result that cannot fit or be serialized shows `[truncated]`. Very deep or large messages may also be truncated.
 
@@ -118,7 +126,11 @@ If registration fails, check outbound HTTPS and Google messaging connectivity on
 
 ### Remote controls
 
-**GM command catalog** shows advertised commands. **Eligible Home Assistant controls** shows the implemented subset. Depending on eligibility, actions can include locks, climate, horn and lights, liftgate and charging controls. GM can still reject a request. **Last remote command** shows the result. For pending commands with supported status links, HA checks every six seconds for up to 90 seconds. An unavailable result leaves completion unknown.
+**GM command catalog** shows advertised commands. **Eligible Home Assistant controls** shows the implemented subset. Depending on eligibility, actions can include locks, climate, horn and lights, liftgate and charging controls. GM can still reject a request.
+
+**Last remote command** uses GM's immediate response. A matching push with the same request reference and an explicit success or failure can resolve a pending command. A new command or reload clears the pending reference. A successful command does not establish current lock or window state.
+
+While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 
 <!-- ha-marketplace:exclude-start -->
 ## Development

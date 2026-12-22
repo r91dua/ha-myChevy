@@ -27,12 +27,15 @@ class Notification:
     refresh_result: str
     fingerprint: str | None = field(default=None, repr=False)
     payload: dict | None = field(default=None, repr=False)
+    telemetry_result: str | None = None
 
     def stored(self):
         """Exclude the optional field entirely when capture is disabled."""
         row = asdict(self)
         if self.payload is None:
             del row["payload"]
+        if self.telemetry_result is None:
+            del row["telemetry_result"]
         return row
 
     def public(self):
@@ -47,6 +50,8 @@ class Notification:
         }
         if self.payload is not None:
             row["payload"] = self.payload
+        if self.telemetry_result is not None:
+            row["telemetry_result"] = self.telemetry_result
         return row
 
     @classmethod
@@ -66,6 +71,7 @@ class Notification:
                     or (item.alert_type is not None and item.alert_type not in EV_TYPES)
                     or item.vehicle_match not in {"matched", "unidentified", "other"}
                     or item.refresh_result not in ATTEMPTED | SKIPPED
+                    or item.telemetry_result not in {None, "applied", "duplicate", "stale", "failed"}
                     or (item.fingerprint is not None and not re.fullmatch("[0-9a-f]{64}", item.fingerprint))):
                 return None
         except (TypeError, ValueError):
@@ -147,6 +153,12 @@ class NotificationHistory:
     def finish(self, item, result):
         if not self._closed and any(row is item for row in self.records):
             item.refresh_result = result
+            self._publish()
+
+    def finish_telemetry(self, item, result):
+        """Applying pushed data is independent of triggering an API read."""
+        if not self._closed and any(row is item for row in self.records):
+            item.telemetry_result = result
             self._publish()
 
     async def async_close(self):

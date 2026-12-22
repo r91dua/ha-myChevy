@@ -19,11 +19,15 @@ class Snapshot:
     completed_reads: int = 0
     fetched_at: dict[str, str] = field(default_factory=dict)
     cached_sources: set[str] = field(default_factory=set)
+    ev_from_push: bool = False
 
     def freshness(self, source: str) -> dict[str, Scalar]:
         if source not in self.fetched_at:
             return {}
-        return {"fetched_at": self.fetched_at[source], "cached": source in self.cached_sources}
+        attributes = {"fetched_at": self.fetched_at[source], "cached": source in self.cached_sources}
+        if source == "charging" and self.ev_from_push:
+            attributes["source"] = "push"
+        return attributes
 
     def as_cache(self) -> dict[str, Any]:
         data: dict[str, Any] = {"fetched_at": self.fetched_at}
@@ -32,6 +36,8 @@ class Snapshot:
             if self.metrics.location is not None:
                 record["lat"], record["lng"] = self.metrics.location
             data["charging"] = record
+            if self.ev_from_push:
+                data["ev_from_push"] = True
         if "health" in self.fetched_at:
             data["health"] = asdict(self.health)
         if "controls" in self.fetched_at:
@@ -56,6 +62,7 @@ class Snapshot:
                     continue
                 if source == "charging":
                     snapshot.metrics = Metrics.from_record(record)
+                    snapshot.ev_from_push = data.get("ev_from_push") is True
                 elif source == "health":
                     if not all(isinstance(record.get(key), dict) for key in ("readings", "groups", "fields")):
                         continue

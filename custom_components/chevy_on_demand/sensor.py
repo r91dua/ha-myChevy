@@ -1,4 +1,4 @@
-"""Readings and support from a manual snapshot of GM's stored data."""
+"""Readings and support from the latest vehicle snapshot."""
 
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN, SensorDeviceClass, SensorEntity, SensorEntityDescription
 from homeassistant.const import (
@@ -101,6 +101,19 @@ EV_NUMERIC_SENSORS = {
     "ev_trip_odometer": "tripodo", "trip_efficiency": "tripcons", "lifetime_efficiency": "lifecons",
     "charging_meter": "meterkwh", "discharge_reserve": "disMinSoc",
 }
+
+
+def _push_reading(snapshot, key: str) -> float | None:
+    """Prefer fresher EV readings for sensors also supplied by vehicle health."""
+    if not snapshot.ev_from_push or not snapshot.metrics:
+        return None
+    if snapshot.fetched_at.get("health", "") > snapshot.fetched_at.get("charging", ""):
+        return None
+    if key == "odometer":
+        return snapshot.metrics.odometer
+    if key == "lifetime_energy_used":
+        return number(snapshot.metrics.extra.get("lifekwh"))
+    return None
 
 DIAGNOSTIC_GROUP_MARKER = "_diagnostic_group_"
 DIAGNOSTIC_GROUP_NAMES = {
@@ -276,6 +289,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             return "Partial" if snapshot.errors or snapshot.cached_sources else "Updated"
         if key == "ev_details":
             return len(snapshot.metrics.extra) if snapshot.metrics else None
+        if (pushed := _push_reading(snapshot, key)) is not None:
+            return pushed
         if key in snapshot.health.readings:
             return snapshot.health.readings[key]
         if snapshot.metrics and key in EV_NUMERIC_SENSORS:
@@ -324,6 +339,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 "fetched_at": snapshot.fetched_at,
                 "cached_sources": sorted(snapshot.cached_sources),
             }
+        if _push_reading(snapshot, key) is not None:
+            return snapshot.freshness("charging")
         if key in snapshot.health.readings:
             return snapshot.freshness("health")
         if snapshot.metrics and (key in EV_SENSOR_KEYS or key == "odometer"):

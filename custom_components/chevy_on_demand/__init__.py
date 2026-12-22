@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from time import monotonic
+from uuid import uuid4
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -18,6 +19,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .ev_push import EVResponse, merge_ev_record, reported_time
 from .gm_auth import GMAuth
 from .http import AuthError, CloudError
 from .push import CONF_PUSH, VERIFY_PUSH, PushManager, belongs_to
@@ -26,7 +28,7 @@ from .snapshot import Snapshot
 from .storage import DOMAIN, history_store, push_store, snapshot_store, token_store, valid_session
 from .vehicle import (
     CABIN_START_COMMAND, CABIN_TEMPERATURE_C, CABIN_TEMPERATURES_C, DIRECT_COMMANDS, ROUTE_NOT_IMPLEMENTED,
-    Command, CommandReceipt, CommandStatus, VehicleClient,
+    Command, CommandReceipt, CommandStatus, Metrics, VehicleClient,
 )
 
 CONFIG_ENTRY_MINOR_VERSION = 4
@@ -63,12 +65,18 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             name=entry.title,
         )
         self._request = asyncio.Lock()
+        # Push can arrive while an HTTP refresh is waiting for the vehicle.
+        # Serialize only the final cache writes and compare timestamps there.
+        self._snapshot_lock = asyncio.Lock()
         self._snapshot_store = snapshot_store(hass, entry.entry_id)
         self.push = PushManager(hass, entry, self)
         self._retry_at = 0.0
         self.refresh_results: dict[str, RefreshResult] = {}
         self.command_result: str | None = None
+        self._pending_command: tuple[Command, str, float] | None = None
         self._command_monitor: asyncio.Task[None] | None = None
+        self._early_replies: dict[str, bool] | None = None
+        self._ev_query: str | None = None
 
     @staticmethod
     def _interval(entry: ConfigEntry) -> timedelta | None:
@@ -125,25 +133,63 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         with self._track_refresh(EV_REFRESH_STATUS) as result:
             async with self._request:
                 try:
-                    metrics = await self.client.metrics(self.vin, refresh=True)
+                    self._ev_query = str(uuid4())
+                    metrics = await self.client.metrics(self.vin, refresh=True, request_id=self._ev_query)
                 except AuthError:
                     self.config_entry.async_start_reauth_if_available(self.hass)
                     raise HomeAssistantError("Sign in to Chevrolet again.") from None
                 except CloudError as err:
                     self._record_retry(err)
+                    if err.reason in {"unexpected_payload", "transport", "invalid_json"} and result.status == "Completed":
+                        return
                     raise HomeAssistantError(f"GM EV refresh failed. {err}.") from None
                 except OSError:
                     raise HomeAssistantError("Could not save the Chevrolet session.") from None
+                finally:
+                    self._ev_query = None
 
-                snapshot = self.data or Snapshot()
-                snapshot.metrics = metrics
-                snapshot.fetched_at["charging"] = dt_util.utcnow().isoformat()
-                snapshot.cached_sources.discard("charging")
-                snapshot.errors.pop("charging", None)
-                snapshot.completed_reads = max(snapshot.completed_reads, 1)
-                await self._snapshot_store.async_save(snapshot.as_cache())
-                self.async_set_updated_data(snapshot)
+                if result.status == "Failed":
+                    raise HomeAssistantError("GM reported the EV refresh failed.")
+                async with self._snapshot_lock:
+                    if not self._keep_push(metrics):
+                        await self._publish_ev(metrics, dt_util.utcnow().isoformat(), pushed=False)
                 result.status = "Completed"
+
+    def _keep_push(self, incoming: Metrics | None) -> bool:
+        """A delayed HTTP response must not undo a newer pushed measurement."""
+        if not self.data or not self.data.ev_from_push or not self.data.metrics:
+            return False
+        current = reported_time(self.data.metrics.extra)
+        stamp = reported_time(incoming.extra) if incoming else None
+        return current is not None and (stamp is None or stamp <= current)
+
+    async def async_apply_ev_push(self, fields: dict, received_at: str) -> str:
+        """Update only EV readings, without a GM request or a command confirmation."""
+        async with self._snapshot_lock:
+            current = self.data.metrics if self.data else None
+            previous = reported_time(current.extra) if current else None
+            stamp = reported_time(fields)
+            if stamp is None or (previous is not None and stamp < previous):
+                return "stale"
+            if stamp == previous:
+                return "duplicate"
+            await self._publish_ev(merge_ev_record(current, fields), received_at, pushed=True)
+            return "applied"
+
+    async def _publish_ev(self, metrics: Metrics, received_at: str, *, pushed: bool) -> None:
+        snapshot = self.data or Snapshot()
+        snapshot.metrics = metrics
+        snapshot.ev_from_push = pushed
+        snapshot.fetched_at["charging"] = received_at
+        snapshot.cached_sources.discard("charging")
+        snapshot.errors.pop("charging", None)
+        snapshot.completed_reads = max(snapshot.completed_reads, 1)
+        await self._snapshot_store.async_save(snapshot.as_cache())
+        if pushed and self.data is not None and self.last_update_success:
+            # Do not postpone the user's scheduled health and controls reads.
+            self.async_update_listeners()
+        else:
+            self.async_set_updated_data(snapshot)
 
     async def _async_update_data(self) -> Snapshot:
         async with self._request:
@@ -168,6 +214,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         snapshot = Snapshot()
         if previous := self.data:
             snapshot.metrics = previous.metrics
+            snapshot.ev_from_push = previous.ev_from_push
             snapshot.health = previous.health
             snapshot.capability = previous.capability
             snapshot.fetched_at = dict(previous.fetched_at)
@@ -193,6 +240,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             await self.client.auth.access_token()
             if self.is_electric is not False and (metrics := await read("charging", self.client.metrics)) is not None:
                 snapshot.metrics = metrics
+                snapshot.ev_from_push = False
             if health := await read("health", self.client.health):
                 snapshot.health = health
             if capability := await read("controls", self.client.capabilities):
@@ -204,9 +252,20 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             raise UpdateFailed(str(err)) from None
         except OSError:
             raise UpdateFailed("Could not save the Chevrolet session.") from None
-        if snapshot.fetched_at.keys() - snapshot.cached_sources:
-            await self._snapshot_store.async_save(snapshot.as_cache())
-        return snapshot
+        async with self._snapshot_lock:
+            # Health and controls can finish well after a push arrived.
+            if self._keep_push(snapshot.metrics):
+                latest = self.data
+                snapshot.metrics = latest.metrics
+                snapshot.ev_from_push = True
+                snapshot.fetched_at["charging"] = latest.fetched_at["charging"]
+                if "charging" in latest.cached_sources:
+                    snapshot.cached_sources.add("charging")
+                else:
+                    snapshot.cached_sources.discard("charging")
+            if snapshot.fetched_at.keys() - snapshot.cached_sources:
+                await self._snapshot_store.async_save(snapshot.as_cache())
+            return snapshot
 
     def _record_retry(self, err: CloudError) -> None:
         delay = max(err.retry_after, 60 if err.status == 429 else 0)
@@ -237,19 +296,38 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         self.command_result = f"{command}: {status}"
         self.async_update_listeners()
 
-    async def _async_monitor_command(self, command: Command, receipt: CommandReceipt) -> None:
-        status = CommandStatus.IN_PROGRESS
+    def _cancel_monitor(self) -> None:
+        self._pending_command = None
+        if self._command_monitor is not None:
+            self._command_monitor.cancel()
+            self._command_monitor = None
+
+    async def _async_monitor_command(self, command: Command, receipt: CommandReceipt, deadline: float) -> None:
+        """Wait for push. Only poll a trusted status link while the receiver is offline."""
         try:
-            async with asyncio.timeout(COMMAND_STATUS_TIMEOUT):
-                while status == CommandStatus.IN_PROGRESS:
+            async with asyncio.timeout(max(0, deadline - monotonic())):
+                while True:
+                    await self.push.disconnected.wait()
                     await asyncio.sleep(COMMAND_STATUS_INTERVAL)
+                    if self.push.connected:
+                        continue
                     async with self._request:
+                        # The receiver may reconnect while another read holds the lock.
+                        if self.push.connected:
+                            continue
+                        if monotonic() >= deadline:
+                            raise TimeoutError
                         if monotonic() < self._retry_at:
                             self._set_command_result(command, "status check stopped during GM cooldown")
                             return
-                        status = await self.client.command_status(self.vin, receipt)
+                        status = await self.client.command_status(
+                            self.vin, receipt, can_check=self.push.disconnected.is_set
+                        )
+                    if status != CommandStatus.IN_PROGRESS:
+                        break
         except TimeoutError:
-            self._set_command_result(command, "timed out waiting for GM confirmation")
+            self._pending_command = None
+            self._set_command_result(command, "timed out, completion unconfirmed")
         except AuthError:
             self.config_entry.async_start_reauth_if_available(self.hass)
             self._set_command_result(command, "status unavailable, sign in to Chevrolet again")
@@ -259,7 +337,33 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         except OSError:
             self._set_command_result(command, "status unavailable (GM session unavailable)")
         else:
+            if status != CommandStatus.SUBMITTED:
+                self._pending_command = None
             self._set_command_result(command, status)
+
+    def confirm_push(self, reply: EVResponse) -> None:
+        """Only an exact, live reference can resolve a request. Never infer physical state."""
+        if not reply.ref:
+            return
+        if reply.ref == self._ev_query:
+            if not reply.success or reply.fields is not None:
+                result = self.refresh_results[EV_REFRESH_STATUS]
+                result.status = "Completed" if reply.success else "Failed"
+                self._ev_query = None
+                self.async_update_listeners()
+            return
+        if self._early_replies is not None:
+            # A delivery can race the POST response containing the request ID.
+            if len(self._early_replies) < 8:
+                self._early_replies.setdefault(reply.ref, reply.success)
+            return
+        if self._pending_command:
+            command, request_id, expires = self._pending_command
+            if monotonic() > expires:
+                self._pending_command = None
+            elif request_id == reply.ref:
+                self._cancel_monitor()
+                self._set_command_result(command, CommandStatus.COMPLETED if reply.success else CommandStatus.FAILED)
 
     async def async_send(self, command: Command, level: int | None = None) -> None:
         if not self.command_available(command):
@@ -269,9 +373,9 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         async with self._request:
             if monotonic() < self._retry_at:
                 raise HomeAssistantError("GM asked us to wait before sending a request.")
-            if self._command_monitor is not None:
-                self._command_monitor.cancel()
-                self._command_monitor = None
+            self._cancel_monitor()
+            deadline = monotonic() + COMMAND_STATUS_TIMEOUT
+            self._early_replies = early = {}
             try:
                 temperature = self.cabin_temperature_c if command == Command.START and self.cabin_temperature_available else None
                 if temperature is None:
@@ -315,17 +419,28 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                         await self._snapshot_store.async_save(self.data.as_cache())
                 self._set_command_result(command, status)
                 raise HomeAssistantError(f"{status}. Vehicle execution was not verified.") from None
+            finally:
+                self._early_replies = None
             if receipt.status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
                 self._set_command_result(command, receipt.status)
                 raise HomeAssistantError(f"Command {receipt.status}.")
-            if receipt.status == CommandStatus.IN_PROGRESS:
-                if not receipt.status_url:
-                    reason = "unsupported status link" if receipt.status_url_rejected else "no status link from GM"
-                    self._set_command_result(command, f"accepted, completion unconfirmed ({reason})")
+            if receipt.status in {CommandStatus.SUBMITTED, CommandStatus.IN_PROGRESS}:
+                if receipt.request_id and receipt.request_id in early:
+                    status = CommandStatus.COMPLETED if early[receipt.request_id] else CommandStatus.FAILED
+                    self._set_command_result(command, status)
+                    if status == CommandStatus.FAILED:
+                        raise HomeAssistantError(f"Command {status}.")
                     return
-                self._command_monitor = self.config_entry.async_create_background_task(
-                    self.hass, self._async_monitor_command(command, receipt), f"{DOMAIN} command status",
-                )
+                if receipt.request_id and monotonic() < deadline:
+                    self._pending_command = command, receipt.request_id, deadline
+                    if receipt.status == CommandStatus.IN_PROGRESS and receipt.status_url:
+                        self._command_monitor = self.config_entry.async_create_background_task(
+                            self.hass, self._async_monitor_command(command, receipt, deadline), f"{DOMAIN} command status",
+                        )
+                        self._set_command_result(command, CommandStatus.IN_PROGRESS)
+                        return
+                self._set_command_result(command, "accepted, completion unconfirmed")
+                return
             self._set_command_result(command, receipt.status)
 
 
@@ -402,6 +517,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> boo
 async def async_unload_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
+    entry.runtime_data._cancel_monitor()
     await entry.runtime_data.push.configure(stop=True)
     await entry.runtime_data.push.history.async_close()
     return True
