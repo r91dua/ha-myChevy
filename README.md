@@ -18,15 +18,36 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
 
-## Install
+<!-- ha-marketplace:exclude-start -->
+## Install from GitHub
 
-1. Download and extract this repository. Copy only the `custom_components/chevy_on_demand` directory into the `custom_components` folder beside your Home Assistant `configuration.yaml`. Confirm that `custom_components/chevy_on_demand/manifest.json` exists.
-2. Restart Home Assistant. Go to **Settings → Devices & services → Add integration → Chevrolet On Demand**.
-3. Open the GM sign-in link in a desktop browser. Open the browser's Network panel and enable **Preserve log** before signing in. Complete the login and MFA on GM's site.
-4. Find the redirect beginning with `msauth.com.gm.mychevrolet://auth` in the request list or the final redirect's Location header. Copy the complete URL from this attempt into Home Assistant's **Authorization callback** field. The browser may say it cannot open the app. Keep the callback private, clear the clipboard and close the Network panel. Never share a network export.
-5. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Polling interval** at `0` for on-demand reads.
+[![Open Chevrolet On Demand in Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=r91dua&repository=ha-myChevy&category=integration)
 
-For upgrades, replace the integration directory and restart HA. Keep the existing config entry to preserve its device ID and alert history. Change options under **Settings → Devices & services → Chevrolet On Demand → Configure**. Older entries may need push enabled manually. Disable the old standalone Chevrolet Push listener before using this integration.
+**Home Assistant 2026.11 or newer** includes Marketplace. This project is available as a custom repository. Use the button above or follow these steps.
+
+1. Go to **Settings → Marketplace → Add from link**. Connect GitHub if asked.
+2. Enter `https://github.com/r91dua/ha-myChevy`, choose **Add**, and select **Integration** if asked for the type.
+3. Open **Chevrolet On Demand** and install the latest stable release. Restart Home Assistant if prompted.
+
+**Older HACS installations** on Home Assistant 2026.10 can use [this HACS link](https://my.home-assistant.io/redirect/hacs_repository/?owner=r91dua&repository=ha-myChevy&category=integration) or **HACS → ⋮ → Custom repositories**. Add the same URL as an **Integration**, download the latest release and restart Home Assistant.
+
+For manual installation, copy only `custom_components/chevy_on_demand` from the [latest release](https://github.com/r91dua/ha-myChevy/releases/latest) into the HA configuration directory under `custom_components/` and restart. Use Marketplace or HACS for managed updates.
+<!-- ha-marketplace:exclude-end -->
+
+## Set up Chevrolet On Demand
+
+If you already have a configured vehicle, keep its existing entry and skip the sign-in steps. To switch from a manual copy, install the same integration through Marketplace and restart when prompted. The integration domain and private storage keys are unchanged.
+
+1. After installation, open **Settings → Devices & services → Add integration → Chevrolet On Demand**.
+2. Open the GM sign-in link in a desktop browser. Open the browser's Network panel and enable **Preserve log** before signing in. Complete the login and MFA on GM's site.
+3. Find the redirect beginning with `msauth.com.gm.mychevrolet://auth` in the request list or the final redirect's Location header. Copy the complete URL from this attempt into Home Assistant's **Authorization callback** field. The browser may say it cannot open the app. Keep the callback private, clear the clipboard and close the Network panel. Never share a network export.
+4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Polling interval** at `0` for on-demand reads.
+
+Change options under **Settings → Devices & services → Chevrolet On Demand → Configure**. Older entries may need push enabled manually. Disable the old standalone Chevrolet Push listener before using this integration.
+
+## Updates
+
+Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories for releases every 48 hours](https://www.home-assistant.io/integrations/marketplace/#custom-repositories). Review and install new versions in **Settings → Updates**, then restart if prompted. On older installations, use HACS to update. Choose a numbered release to follow stable versions. A commit to the default branch alone does not publish a new release.
 
 ## When data changes
 
@@ -63,6 +84,7 @@ If registration fails, check outbound HTTPS and Google messaging connectivity on
 
 **GM command catalog** shows advertised commands. **Eligible Home Assistant controls** shows the implemented subset. Depending on eligibility, actions can include locks, climate, horn and lights, liftgate and charging controls. GM can still reject a request. **Last remote command** shows the result. For pending commands with supported status links, HA checks every six seconds for up to 90 seconds. An unavailable result leaves completion unknown.
 
+<!-- ha-marketplace:exclude-start -->
 ## Development
 
 The fixture suite runs without a vehicle, GM login or live push receiver. It was tested with Python 3.14 and Home Assistant Core 2026.10.4. Run these commands in a fresh virtual environment from the repository root.
@@ -75,3 +97,8 @@ python -m pytest --asyncio-mode=auto -q ha_tests
 The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
 
 Browser authentication adapts [hass-mychevrolet](https://github.com/babgvant/hass-mychevrolet) under its [MIT license](custom_components/chevy_on_demand/LICENSE). [OnStarJS](https://github.com/BigThunderSR/OnStarJS) provided a reference for vehicle requests.
+
+### Publishing an update
+
+Change `version` in `custom_components/chevy_on_demand/manifest.json`, run the tests and check the validation workflow. Publish a GitHub release with the exact same version as the tag, for example `0.5.3`. Include any upgrade instructions in the release notes. Marketplace and HACS read the integration folder from the release source, so no ZIP asset is required.
+<!-- ha-marketplace:exclude-end -->
