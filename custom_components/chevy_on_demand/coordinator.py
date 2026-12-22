@@ -30,6 +30,7 @@ from .vehicle import (
     CABIN_START_COMMAND,
     CABIN_TEMPERATURE_C,
     CABIN_TEMPERATURES_C,
+    CHARGING_CONTROLS,
     Command,
     CommandPoll,
     CommandStatus,
@@ -184,10 +185,14 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 return "stale"
             if stamp == previous:
                 return "duplicate"
+            if check := self.commands.charge_check:
+                check.observe(fields)
             await self._publish_ev(merge_ev_record(current, fields), received_at, pushed=True)
             return "applied"
 
     async def _publish_ev(self, metrics: Metrics, received_at: str, *, pushed: bool) -> None:
+        if not pushed and (check := self.commands.charge_check):
+            check.observe(metrics.extra)
         snapshot = self.data or Snapshot()
         snapshot.metrics = metrics
         snapshot.ev_source = "push" if pushed else None
@@ -285,6 +290,8 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                     snapshot.cached_sources.add("charging")
                 else:
                     snapshot.cached_sources.discard("charging")
+            elif snapshot.metrics and "charging" not in snapshot.cached_sources and (check := self.commands.charge_check):
+                check.observe(snapshot.metrics.extra)
             if snapshot.fetched_at.keys() - snapshot.cached_sources:
                 await self._snapshot_store.async_save(snapshot.as_cache())
             return snapshot
@@ -301,6 +308,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         return (
             self.last_update_success
             and self.data is not None
+            and (command not in CHARGING_CONTROLS or self.is_electric is not False)
             and self.data.capability.controls.get(command) == "eligible"
         )
 
@@ -332,6 +340,29 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             if "controls" in self.data.fetched_at:
                 await self._snapshot_store.async_save(self.data.as_cache())
 
+    async def async_apply_command_readings(self, payload: dict) -> None:
+        """Keep the POST body transient, even when notification capture is enabled."""
+        parts = status_sections(payload, self.vin, self.client.known_ev_id(self.vin))
+        if parts:
+            await self._apply_response(parts, "command_response")
+
+    async def _apply_response(self, parts: list[dict], source: str) -> str | None:
+        """Serialize measurement comparisons with push, without resetting scheduled reads."""
+        try:
+            async with self._snapshot_lock:
+                snapshot = self.data or Snapshot()
+                outcome = merge_status(
+                    snapshot, parts, dt_util.utcnow(), electric=self.is_electric is not False,
+                    source=source, check=self.commands.charge_check,
+                )
+                if outcome == "applied":
+                    await self._snapshot_store.async_save(snapshot.as_cache())
+                    self._publish_measurements(snapshot)
+                return outcome
+        except HomeAssistantError, CloudError, OSError, ValueError, TypeError, OverflowError:
+            _LOGGER.warning("Could not apply vehicle readings from command response")
+            return "failed"
+
     async def async_apply_status_poll(self, command: Command, poll: CommandPoll) -> CommandStatus:
         """Process a final reply even when no diagnostic payload will be retained."""
         if not poll.payload or poll.status == CommandStatus.SUBMITTED:
@@ -342,16 +373,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         now = dt_util.utcnow()
         outcome = None
         if poll.status in {CommandStatus.COMPLETED, CommandStatus.PARTIAL_SUCCESS}:
-            try:
-                async with self._snapshot_lock:
-                    snapshot = self.data or Snapshot()
-                    outcome = merge_status(snapshot, parts, now, electric=self.is_electric is not False)
-                    if outcome == "applied":
-                        await self._snapshot_store.async_save(snapshot.as_cache())
-                        self._publish_measurements(snapshot)
-            except HomeAssistantError, CloudError, OSError, ValueError, TypeError, OverflowError:
-                _LOGGER.warning("Could not apply vehicle readings from command status")
-                outcome = "failed"
+            outcome = await self._apply_response(parts, "status_poll")
         # Capture controls retention only. The readings above apply even if
         # the user never enables diagnostic history payloads.
         if self.push.history.save_payloads:

@@ -1,7 +1,7 @@
 """GM account discovery, cached vehicle readings and explicit commands."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from secrets import token_hex
 from time import monotonic, time
@@ -21,6 +21,7 @@ from .http import (
     request_json,
     trusted_url,
 )
+from .status_poll import status_sections
 from .telemetry import (
     FIELD_NAME,
     VehicleHealth,
@@ -57,6 +58,8 @@ class CommandReceipt:
     request_id: str | None = None
     status_url: str | None = None
     status_url_rejected: bool = False
+    # Only held while accepting an immediate charging response, never persisted.
+    readings: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_response(
@@ -90,6 +93,42 @@ class CommandReceipt:
                     return cls(CommandStatus.IN_PROGRESS, request_id, status_url)
             return cls(CommandStatus.IN_PROGRESS, request_id, status_url_rejected=any(candidates))
         return cls(request_id=request_id)
+
+
+def _check_charging_response(response: dict, vin: str, vehicle_id: str | None, request_id: str | None) -> None:
+    """Reject mismatched or ambiguous results before accepting a status or measurements."""
+    parts = status_sections(response, vin, vehicle_id)
+    if not parts:
+        raise CloudError(stage="ev_command", reason="unexpected_command_response")
+    for part in parts:
+        if request_id and any(part.get(key, request_id) != request_id for key in ("ref", "clientRequestId")):
+            raise CloudError(stage="ev_command", reason="unexpected_command_response")
+        status = str(part.get("status", "")).strip().upper()
+        if (part.get("success", True) is not True or part.get("error") or part.get("errors")
+                or status in {"FAILED", "FAILURE", "ERROR", "DENIED", "REJECTED", "CANCELED", "CANCELLED"}):
+            raise CloudError(stage="ev_command", reason="command_response_error")
+
+
+def _ev_receipt(response: dict, reference: str, vin: str, vehicle_id: str) -> CommandReceipt:
+    """A GM One receipt can be empty or contain the final EV sample."""
+    _check_charging_response(response, vin, vehicle_id, reference)
+    status = CommandStatus.SUBMITTED
+    if response.get("success") is True and response.get("ref") == reference:
+        status = CommandStatus.COMPLETED
+    return CommandReceipt(status, reference, readings=response or None)
+
+
+def _override_receipt(
+    receipt: CommandReceipt, response: dict, vin: str, vehicle_id: str | None,
+) -> CommandReceipt:
+    if receipt.status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
+        return receipt
+    _check_charging_response(response, vin, vehicle_id, None)
+    if response.get("requestId", receipt.request_id) != receipt.request_id:
+        raise CloudError(stage="vehicle_command", reason="unexpected_command_response")
+    if receipt.status in {CommandStatus.COMPLETED, CommandStatus.PARTIAL_SUCCESS} or response.get("success") is True:
+        return replace(receipt, readings=response)
+    return receipt
 
 
 def _command_status_url(link: Any, command_url: str) -> str | None:
@@ -146,10 +185,12 @@ class Command(StrEnum):
     UNLOCK_TRUNK = "Unlock trunk"
     STOP_CHARGING = "Stop charging"
     SET_LIMIT = "Set charge limit"
+    CHARGE_NOW = "Charge now"
 
 
 CLIMATE_COMMANDS = (Command.START, Command.STOP)
-DIRECT_COMMANDS = (Command.LOCK, Command.UNLOCK, *CLIMATE_COMMANDS)
+DIRECT_COMMANDS = (Command.LOCK, Command.UNLOCK, *CLIMATE_COMMANDS, Command.CHARGE_NOW)
+CHARGING_CONTROLS = (Command.SET_LIMIT, Command.CHARGE_NOW, Command.STOP_CHARGING)
 CABIN_TEMPERATURE_C = "cabin_temperature_c"
 CABIN_TEMPERATURES_C = range(16, 31)
 CABIN_START_COMMAND = "remotePreConditionEvStart"
@@ -169,7 +210,8 @@ COMMAND_NAMES = {
     Command.LOCK_TRUNK: ("lockTrunk",),
     Command.UNLOCK_TRUNK: ("unlockTrunk",),
     Command.STOP_CHARGING: ("stopCharging", "performStopCharging"),
-    Command.SET_LIMIT: ("setChargeLevelTarget", "performSetChargingSettings", EV_TARGET_UPDATE),
+    Command.SET_LIMIT: ("setChargeLevelTarget", "performSetChargingSettings", EV_TARGET_UPDATE, "setTargetChargeLevel"),
+    Command.CHARGE_NOW: ("chargeOverride", "evChargeOverride"),
 }
 
 EV_COMMAND_ACTIONS = {Command.SET_LIMIT: "performSetChargingSettings", Command.STOP_CHARGING: "performStopCharging"}
@@ -206,6 +248,7 @@ class ControlSupport:
     unsupported_routes: tuple[str, ...] = ()
     legacy_actions: tuple[Command, ...] = ()
     details: dict = field(default_factory=dict, repr=False)
+    missing_routes: tuple[str, ...] = ()
 
     def available_commands(self) -> dict[str, dict[str, str | list[str]]]:
         """List every eligible GM command, even when HA has no matching action."""
@@ -226,6 +269,8 @@ def _command_url(command: Command, vin: str, *, legacy: bool = False) -> str:
     action = COMMAND_NAMES[command][0]
     if legacy:
         return f"https://{GM_HOST}/api/v1/account/vehicles/{vin}/commands/{action}"
+    if command == Command.CHARGE_NOW:
+        return f"https://{GM_HOST}/veh/ev/v3/chargeOverride/{vin}"
     return f"https://{GM_HOST}/veh/cmd/v3/{action}/{vin}"
 
 
@@ -258,6 +303,11 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         if command not in EV_COMMAND_ACTIONS:
             routes += (_command_url(command, vin, legacy=True),)
         expected_routes.update(dict.fromkeys(aliases, routes))
+    # The app's percentage screen uses GM One even though the vehicle
+    # catalog can describe this capability with a VIN-specific EV v3 URL.
+    # Recognize the marker, never send a guessed v3 body or retry via v3.
+    for name in (EV_TARGET_UPDATE, "setTargetChargeLevel"):
+        expected_routes[name] += (f"https://{GM_HOST}/veh/ev/v3/setTargetChargeLevel/{vin}",)
     expected_routes[CABIN_START_COMMAND] = expected_routes[COMMAND_NAMES[Command.START][0]]
     catalog = {}
     advertised_routes: dict[str, set[str]] = {}
@@ -282,8 +332,9 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
     matches = {name: {route for route in expected_routes[name] if any(_matches_advertised_route(link, route, vin) for link in links)}
                for name, links in advertised_routes.items()}
     unsupported = {name for name, routes in matches.items() if not routes}
-    if EV_TARGET_UPDATE in catalog and EV_TARGET_UPDATE not in advertised_routes:
-        unsupported.add(EV_TARGET_UPDATE)
+    require_route = {EV_TARGET_UPDATE, "setTargetChargeLevel", *COMMAND_NAMES[Command.CHARGE_NOW]}
+    missing = require_route.intersection(catalog).difference(advertised_routes)
+    unsupported.update(missing)
     support = {}
     legacy_actions = []
     for command, aliases in COMMAND_NAMES.items():
@@ -291,7 +342,8 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         status = next((catalog[name] for name in known_names if catalog[name] != "eligible"),
                       "eligible" if known_names else "not advertised")
         names_with_routes = [name for name in known_names if name in advertised_routes]
-        if status == "eligible" and all(name in unsupported for name in (names_with_routes or known_names)):
+        conflicting = command in CHARGING_CONTROLS and unsupported.intersection(known_names)
+        if status == "eligible" and (conflicting or all(name in unsupported for name in (names_with_routes or known_names))):
             status = ROUTE_NOT_IMPLEMENTED
         if status == "eligible" and command not in EV_COMMAND_ACTIONS:
             compatible = set().union(*(matches[name] for name in names_with_routes))
@@ -305,7 +357,7 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
             unsupported.add(CABIN_START_COMMAND)
     return ControlSupport(
         support, catalog, tuple(sorted(unsupported)), tuple(legacy_actions),
-        details=vehicle_details(response),
+        details=vehicle_details(response), missing_routes=tuple(sorted(missing)),
     )
 
 
@@ -508,32 +560,38 @@ class VehicleClient:
         token = await self._vehicle_token(vin)
         legacy = command in support.legacy_actions
         command_url = _command_url(command, vin, legacy=legacy)
-        is_charging_command = command in EV_COMMAND_ACTIONS
-        if is_charging_command:
+        uses_ev_session = command in EV_COMMAND_ACTIONS
+        if uses_ev_session:
             ev_token, vehicle_id = await self._ev_session(token, vin)
-            body = {"vehicleId": vehicle_id, "noMetricsRefresh": "true", "clientRequestId": str(uuid4())}
+            body = {"vehicleId": vehicle_id, "clientRequestId": str(uuid4())}
             if command == Command.SET_LIMIT:
                 body.update(
                     tcl=str(level),
                     clientDeviceId=self.auth.device_id,
                     refreshTrigger="setTargetChargeLevel",
+                    thunkKeySuffix=vin,
                 )
+            else:
+                body["noMetricsRefresh"] = "true"
             try:
                 response = await request_json(
                     self.auth.session, "POST", command_url, EV_HOST,
                     params={**self._ev_params(vin), "varch": "globalb"},
                     headers={"x-gm-mobiletoken": token, "x-gm-token": ev_token},
                     data=body, allow_empty=True, stage="ev_command", read_forbidden_code=command == Command.SET_LIMIT,
+                    timeout_seconds=240 if command == Command.SET_LIMIT else 20,
                 )
             except CloudError as err:
                 if err.status in (401, 403):
                     self._ev_sessions.pop(vin, None)
                 raise
-            receipt = CommandReceipt(request_id=body["clientRequestId"])
+            receipt = _ev_receipt(response, body["clientRequestId"], vin, vehicle_id)
         else:
             action = COMMAND_NAMES[command][0]
             body = None
-            if command == Command.START and cabin_temperature_c is not None:
+            if command == Command.CHARGE_NOW:
+                body = {"chargeOverrideRequest": {"mode": "CHARGE_NOW"}}
+            elif command == Command.START and cabin_temperature_c is not None:
                 body = {"cabinTemperature": cabin_temperature_c}
             elif command in (Command.LOCK, Command.UNLOCK):
                 body = {f"{action}DoorRequest": {"delay": 0}}
@@ -550,8 +608,10 @@ class VehicleClient:
                 json={} if legacy and body is None else body, allow_empty=True, response_metadata=metadata, stage="vehicle_command",
             )
             receipt = CommandReceipt.from_response(response, command_url=command_url, location=metadata.location)
+            if command == Command.CHARGE_NOW:
+                receipt = _override_receipt(receipt, response, vin, self.known_ev_id(vin))
         if receipt.status not in {CommandStatus.FAILED, CommandStatus.CANCELED} and (response.get("error") or response.get("errors")):
-            raise CloudError(stage="ev_command" if is_charging_command else "vehicle_command", reason="command_response_error")
+            raise CloudError(stage="ev_command" if uses_ev_session else "vehicle_command", reason="command_response_error")
         return receipt
 
     async def command_status(

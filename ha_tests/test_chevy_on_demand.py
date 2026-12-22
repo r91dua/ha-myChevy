@@ -796,7 +796,7 @@ async def test_vehicle_capabilities_health_and_single_command() -> None:
     (Command.LOCK, "lockDoor", "https://example.invalid/veh/cmd/v3/lock/{VIN}", None, None, "command_route_not_implemented"),
     (Command.LOCK, "lockDoor", "/veh/cmd/v1/lock/{VIN}", None, None, "command_route_not_implemented"),
     (Command.UNLOCK, "unlockDoor", "/veh/cmd/v3/unlock/1GC00000000009999", None, None, "command_route_not_implemented"),
-    (Command.SET_LIMIT, "evTargetChargeLevelUpdate", "/veh/ev/v3/setTargetChargeLevel/{VIN}", 85, None,
+    (Command.SET_LIMIT, "evTargetChargeLevelUpdate", "/veh/ev/v3/setTargetChargeLevel/1GC00000000009999", 85, None,
      "command_route_not_implemented"),
     (Command.SET_LIMIT, "evTargetChargeLevelUpdate", None, 85, None, "command_route_not_implemented"),
     (Command.STOP_CHARGING, "evFastChargeStop", "/veh/ev/v3/stopFastCharge/{VIN}", None, None, "command_not_eligible"),

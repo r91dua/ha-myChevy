@@ -12,6 +12,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
+| Comparing requested battery targets and active charging with fresh measurements | `charge_check.py`, shown on Last remote command by `sensor.py` |
 | Google enrollment, GM registration, decoding and listener lifecycle | `google_receiver.py`, `push_api.py`, `push_client.py` and `push.py` |
 | Notification classification, diagnostic filtering and bounded history | `notifications.py`, `payload.py` and `notification_history.py` |
 | EV fields, health diagnostics and cache serialization | `ev_metrics.py`, `telemetry.py` and `snapshot.py` |
@@ -27,6 +28,8 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 4. **Command status.** `CommandManager` can check a pending command when push is offline. `VehicleClient.command_status` checks the returned request ID. `status_poll.status_sections` checks vehicle identity along known response paths. Successful or partially successful replies can supply readings to `merge_status`. A status alone leaves measurements unchanged.
 
 Push and status updates share EV validation and merging in `ev_metrics.py`. The coordinator persists accepted changes and notifies entities. A telemetry update should leave the next scheduled health and controls read on its original schedule.
+
+5. **Charging control responses.** The client checks the request and vehicle identity before passing immediate readings to the coordinator. `status_poll.py` shares field validation and clock checks across immediate and polled responses. A direct response uses the source `command_response` and bypasses notification history. `ChargeCheck` observes only fields supplied by fresh samples. It can remain active after GM reports command success.
 
 ## Concurrency and time
 

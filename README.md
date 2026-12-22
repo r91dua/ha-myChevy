@@ -15,6 +15,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
 | Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
+| Charge limit and Charge now | The 0.5.12 changes have only been exercised with simulated GM responses. Live acceptance, valid percentages and schedule behavior need vehicle testing. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
 
@@ -155,6 +156,17 @@ Starting in 0.5.11, silent `SUBS_NOTFN` notifications can confirm door or trunk 
 To verify a response, check **Diagnostic → Notification history**. A recognized final reply for this vehicle shows `kind: command_response`, `command_status` and, when identifiable, `command`. A history entry can describe a command sent elsewhere. Only a match to HA's pending request changes **Last remote command**.
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
+
+### Testing charging controls in 0.5.12
+
+After updating and restarting HA, press **Read vehicle data** once. Restored control lists can predate this release. Open the vehicle device and check **Eligible Home Assistant controls**. If a control stays unavailable, check **GM command catalog** for `unsupported_routes` and its subset `missing_routes`. These lists contain command names only. The new EV v3 entries need a recognized URL and current eligibility.
+
+- **Charge limit** sets the battery target percentage. Use a value your car offers, such as 80, 90 or 100. Check which charging location profile the vehicle is using. The number displays the last measured target. Charging power is a separate setting.
+- **Charge now** requests a one-time override. Test when plugged in, below the target and waiting for a schedule. The button sends no schedule or charging mode changes. A delayed mode can remain selected during active charging.
+
+Try one control at a time. **Last remote command** shows GM's result. Its `verification` attribute compares fresh readings with the requested target or active charging state for up to four minutes. **Observed** means the vehicle reported the desired value during that window. This can also happen if the vehicle was already in that state. **Different reading** can change as newer telemetry arrives. **Unconfirmed** means HA could not verify the change. Check the vehicle before trying again.
+
+Immediate dated EV readings, push and status replies can update sensors with payload capture off. HA allows up to four minutes for a matching EV control reply. The disconnected polling limit remains 90 seconds. No automatic follow-up refresh is added. Use **Refresh EV telemetry** for an explicit measurement if needed.
 
 <!-- ha-marketplace:exclude-start -->
 ## Development

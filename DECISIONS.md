@@ -16,6 +16,14 @@ The integration avoids redundant requests and vehicle wakeups. A connected recei
 
 EV refresh has no status link. The `moreInfo` flag alone triggers no lookup. A zero scheduled interval disables timed reads. The optional stored read after a matching charging hint has a separate switch and one-minute limit.
 
+## Charging controls in 0.5.12
+
+For an eligible `evTargetChargeLevelUpdate`, recognize the fixed GM EV v3 target path for this VIN as a capability. Use the app percentage screen's GM One `performSetChargingSettings` operation with the selected EV session. Include the VIN suffix and refresh trigger and omit `noMetricsRefresh` for target changes. The [community report](https://github.com/BigThunderSR/homeassistant-addons-onstar2mqtt/issues/1662) describes similar request fields on a different vehicle. The v3 percentage body remains unverified. Never try a second write through another endpoint.
+
+Charge now uses `chargeOverrideRequest.mode` set to `CHARGE_NOW` on a recognized v3 or legacy override route. Never convert this button into a profile or schedule write. Unknown or missing routes for these new catalog entries remain unavailable. The vehicle details read exposes the missing route names without storing their URLs.
+
+EV controls can accept a matching push for 240 seconds from submission. This extends only passive tracking beyond the original 90-second GET budget. A fresh target or charging state can establish what the vehicle reported independently of the request result. Keep the requested value and comparison in memory, use only newly supplied timestamped fields, and clear on replacement or unload. Avoid an extra vehicle query or an optimistic sensor update. All new writes and response formats have fixture coverage only.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

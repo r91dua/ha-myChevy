@@ -75,7 +75,7 @@ class Snapshot:
                 if source == "charging":
                     snapshot.metrics = Metrics.from_record(record)
                     origin = data.get("ev_source", "push" if data.get("ev_from_push") is True else None)
-                    if origin in ("push", "status_poll"):
+                    if origin in ("push", "status_poll", "command_response"):
                         snapshot.ev_source = origin
                 elif source == "health":
                     if not all(isinstance(record.get(key), dict) for key in ("readings", "groups", "fields")):
@@ -97,6 +97,7 @@ class Snapshot:
                         continue
                     unsupported = record.get("unsupported_routes", [])
                     legacy = record.get("legacy_actions", [])
+                    missing = record.get("missing_routes", [])
                     snapshot.capability = ControlSupport(
                         {command: status for command in Command if isinstance(status := controls.get(command.value), str)},
                         {name: status for name, status in advertised.items() if FIELD_NAME.fullmatch(name) and isinstance(status, str)},
@@ -105,6 +106,8 @@ class Snapshot:
                         tuple(command for command in Command if command.value in legacy)
                         if isinstance(legacy, (list, tuple)) else (),
                         details=clean_details(record.get("details")),
+                        missing_routes=tuple(name for name in missing if isinstance(name, str) and name in advertised
+                                             and FIELD_NAME.fullmatch(name)) if isinstance(missing, (list, tuple)) else (),
                     )
             except (ValueError, CloudError):
                 continue

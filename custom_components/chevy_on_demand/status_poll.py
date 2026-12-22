@@ -1,9 +1,9 @@
 """Extract vehicle readings from the body of a matched command status response."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from .ev_metrics import merge_ev_record, reported_time, validated_fields
-from .snapshot import Snapshot
 from .telemetry import (
     HEALTH_READINGS,
     coordinates,
@@ -11,6 +11,10 @@ from .telemetry import (
     number,
     vehicle_health,
 )
+
+if TYPE_CHECKING:
+    from .charge_check import ChargeCheck
+    from .snapshot import Snapshot
 
 # Both API generations occur in OnStar responses. Only these fields are
 # measurements. In particular, a successful lock command is not a lock sensor.
@@ -35,7 +39,7 @@ def status_sections(payload: dict, vin: str, vehicle_id: str | None) -> list[dic
         part, parent_time, depth = stack.pop()
         if depth > 6 or len(parts) >= 32:
             return []
-        if any(part.get(key, vin) != vin for key in ("vin", "VIN", "vehicleVIN")):
+        if any(part.get(key, vin) != vin for key in ("vin", "VIN", "vehicleVIN", "vehicleVin")):
             return []
         if vehicle_id and part.get("vehicleId", vehicle_id) != vehicle_id:
             return []
@@ -140,7 +144,10 @@ def _ev_fields(part: dict, ev: dict, now: float, old_gps: float | None) -> dict:
     return values
 
 
-def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electric: bool) -> str | None:
+def merge_status(
+    snapshot: Snapshot, parts: list[dict], now: datetime, *, electric: bool,
+    source: str = "status_poll", check: ChargeCheck | None = None,
+) -> str | None:
     """Merge only supplied values. Keep the original clocks for undated partial data."""
     previous = reported_time(snapshot.metrics.extra) if snapshot.metrics else None
     old_gps = number(snapshot.metrics.extra.get("gpsutc")) if snapshot.metrics else None
@@ -163,7 +170,13 @@ def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electr
             continue
         values = _ev_fields(part, ev, now.timestamp(), old_gps)
         if _EV_VALUES.intersection(values):
+            # A delayed POST can arrive after newer push data. Never let
+            # an undated acknowledgement overwrite a measured EV sample.
+            if source == "command_response" and reported_time(values) is None:
+                continue
             fields.update(values)
+            if check:
+                check.observe(values)
 
     health = vehicle_health({"diagnostics": diagnostics})
     if "temp" in fields and "ambient_temperature" not in health.readings:
@@ -173,7 +186,7 @@ def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electr
     received = now.isoformat()
     if fields:
         snapshot.metrics = merge_ev_record(snapshot.metrics, fields)
-        snapshot.ev_source = "status_poll"
+        snapshot.ev_source = source
         snapshot.fetched_at["charging"] = received
         snapshot.cached_sources.discard("charging")
     if health.readings:

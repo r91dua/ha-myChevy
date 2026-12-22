@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 from .http import GM_HOST
-from .vehicle import CABIN_START_COMMAND, COMMAND_NAMES, Command, CommandStatus
+from .vehicle import CABIN_START_COMMAND, CHARGING_CONTROLS, COMMAND_NAMES, Command, CommandStatus
 
 # The same GM action can serve multiple HA controls, notably horn and lights.
 # An exact request ID is still required even when the action is unique.
@@ -17,7 +17,7 @@ _ACTIONS[CABIN_START_COMMAND] = frozenset({Command.START})
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _HISTORY_URL = re.compile(
-    rf"https://{re.escape(GM_HOST)}(?::443)?/veh/cmd/v3/history/"
+    rf"https://{re.escape(GM_HOST)}(?::443)?/veh/(?P<service>cmd|ev)/v3/history/"
     rf"(?P<action>[A-Za-z0-9_-]+)/requests/(?P<request_id>{_REQUEST_ID.pattern})"
 )
 _FINAL_STATUS = {
@@ -76,6 +76,8 @@ def subscription_reply(payload: dict, vin: str) -> CommandReply | None:
         url = data["url"]
         match = _HISTORY_URL.fullmatch(url) if isinstance(url, str) else None
         if not match or _ACTIONS.get(match["action"]) != actions:
+            return None
+        if match["service"] == "ev" and not actions.issubset(CHARGING_CONTROLS):
             return None
         if "requestId" in data and request_id != match["request_id"]:
             return None

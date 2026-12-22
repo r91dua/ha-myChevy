@@ -1,17 +1,19 @@
 """Submit a single vehicle command and track GM's response across push outages."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .charge_check import ChargeCheck
 from .command_push import CommandReply
 from .http import AuthError, CloudError
 from .storage import DOMAIN
 from .vehicle import (
     CABIN_START_COMMAND,
+    CHARGING_CONTROLS,
     ROUTE_NOT_IMPLEMENTED,
     Command,
     CommandPoll,
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 
 COMMAND_STATUS_INTERVAL = 6
 COMMAND_STATUS_TIMEOUT = 90
+EV_CONFIRMATION_TIMEOUT = 240
 _MAX_EARLY_REPLIES = 8
 
 _STAGE_LABELS = {
@@ -51,6 +54,8 @@ class CommandManager:
     def __init__(self, coordinator: "OnDemandCoordinator") -> None:
         self.coordinator = coordinator
         self.result: str | None = None
+        self.charge_check: ChargeCheck | None = None
+        self._check_timer: asyncio.TimerHandle | None = None
         self.pending: PendingCommand | None = None
         self.monitor: asyncio.Task[None] | None = None
         self._early_replies: list[CommandReply] | None = None
@@ -60,7 +65,15 @@ class CommandManager:
         self.coordinator.async_update_listeners()
 
     def cancel(self) -> None:
-        """Stop local tracking on unload, confirmation or replacement by a new command."""
+        """Forget the previous command on unload or replacement."""
+        self._stop_tracking()
+        self.charge_check = None
+        if self._check_timer:
+            self._check_timer.cancel()
+            self._check_timer = None
+
+    def _stop_tracking(self) -> None:
+        """A GM acknowledgement can arrive before the measured state changes."""
         self.pending = None
         if self.monitor is not None:
             self.monitor.cancel()
@@ -79,14 +92,29 @@ class CommandManager:
                 raise HomeAssistantError("GM asked us to wait before sending a request.")
             self.cancel()
             # Submission and every disconnect share one budget, even if push flaps.
-            deadline = monotonic() + COMMAND_STATUS_TIMEOUT
+            start = monotonic()
+            poll_until = start + COMMAND_STATUS_TIMEOUT
+            deadline = start + EV_CONFIRMATION_TIMEOUT if command in CHARGING_CONTROLS else poll_until
+            if command in (Command.SET_LIMIT, Command.CHARGE_NOW):
+                self.charge_check = ChargeCheck(level if command == Command.SET_LIMIT else None, deadline)
+                self._check_timer = asyncio.get_running_loop().call_later(
+                    EV_CONFIRMATION_TIMEOUT, owner.async_update_listeners
+                )
+                self._publish(command, "submitting")
             early: list[CommandReply] = []
             self._early_replies = early
             try:
                 receipt = await self._submit(command, level)
+                if receipt.readings and receipt.status not in (CommandStatus.FAILED, CommandStatus.CANCELED):
+                    await owner.async_apply_command_readings(receipt.readings)
+                    receipt = replace(receipt, readings=None)
+                self._accept_receipt(command, receipt, early, deadline, poll_until)
+            except (HomeAssistantError, asyncio.CancelledError):
+                self.cancel()
+                owner.async_update_listeners()
+                raise
             finally:
                 self._early_replies = None
-            self._accept_receipt(command, receipt, early, deadline)
 
     async def _submit(self, command: Command, level: int | None) -> CommandReceipt:
         owner = self.coordinator
@@ -114,6 +142,10 @@ class CommandManager:
         """Only explicit eligibility or route changes should disable controls."""
         support = self.coordinator.data.capability
         match err.reason:
+            case "unexpected_command_response":
+                return "GM reply did not match the charging request"
+            case "command_response_error" if command in CHARGING_CONTROLS:
+                return "GM reported a charging error"
             case "command_not_eligible":
                 support.controls[command] = "eligibility changed"
                 status = "GM no longer reports eligibility"
@@ -136,30 +168,32 @@ class CommandManager:
         return status
 
     def _accept_receipt(
-        self, command: Command, receipt: CommandReceipt, early: list[CommandReply], deadline: float
+        self, command: Command, receipt: CommandReceipt, early: list[CommandReply], deadline: float, poll_until: float
     ) -> None:
         status = receipt.status
         if status in {CommandStatus.SUBMITTED, CommandStatus.IN_PROGRESS}:
             request_id = receipt.request_id
             reply = next((r for r in early if request_id and r.matches(command, request_id)), None)
             if reply is None or monotonic() > deadline:
-                self._track(command, receipt, deadline)
+                self._track(command, receipt, deadline, poll_until)
                 return
             status = reply.status
         self._publish(command, status)
         if status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
             raise HomeAssistantError(f"Command {status}.")
 
-    def _track(self, command: Command, receipt: CommandReceipt, deadline: float) -> None:
+    def _track(self, command: Command, receipt: CommandReceipt, deadline: float, poll_until: float) -> None:
         # A reference is enough for a future push. Only the trusted URL in a
         # pending receipt also allows a read-only status check.
         if receipt.request_id and monotonic() < deadline:
             self.pending = PendingCommand(command, receipt.request_id, deadline)
-            if receipt.status == CommandStatus.IN_PROGRESS and receipt.status_url:
+            can_poll = receipt.status == CommandStatus.IN_PROGRESS and bool(receipt.status_url)
+            if can_poll or command in CHARGING_CONTROLS:
                 owner = self.coordinator
                 self.monitor = owner.config_entry.async_create_background_task(
-                    owner.hass, self._monitor(self.pending, receipt), f"{DOMAIN} command status"
+                    owner.hass, self._monitor(self.pending, receipt, poll_until), f"{DOMAIN} command status"
                 )
+            if can_poll:
                 self._publish(command, CommandStatus.IN_PROGRESS)
                 return
         self._publish(command, "accepted, completion unconfirmed")
@@ -180,19 +214,33 @@ class CommandManager:
             return None
         if not reply.matches(pending.command, pending.request_id):
             return None
-        self.cancel()
+        if reply.status in (CommandStatus.FAILED, CommandStatus.CANCELED):
+            self.cancel()
+        else:
+            self._stop_tracking()
         self._publish(pending.command, reply.status)
         return pending.command
 
-    async def _monitor(self, pending: PendingCommand, receipt: CommandReceipt) -> None:
+    async def _monitor(self, pending: PendingCommand, receipt: CommandReceipt, poll_until: float) -> None:
+        """Only the first 90 seconds can include status GETs. Then wait passively for EV push."""
+        if receipt.status == CommandStatus.IN_PROGRESS and receipt.status_url:
+            await self._poll(pending, receipt, poll_until)
+        if self.pending is pending and pending.command in CHARGING_CONTROLS:
+            await asyncio.sleep(max(0, pending.deadline - monotonic()))
+            if self.pending is pending:
+                self.pending = None
+                self._publish(pending.command, "timed out, completion unconfirmed")
+
+    async def _poll(self, pending: PendingCommand, receipt: CommandReceipt, poll_until: float) -> None:
         owner = self.coordinator
         command = pending.command
         try:
-            async with asyncio.timeout(max(0, pending.deadline - monotonic())):
-                poll = await self._wait_for_status(receipt, pending.deadline)
+            async with asyncio.timeout(max(0, poll_until - monotonic())):
+                poll = await self._wait_for_status(receipt, poll_until)
         except TimeoutError:
-            self.pending = None
-            self._publish(command, "timed out, completion unconfirmed")
+            if command not in CHARGING_CONTROLS:
+                self.pending = None
+                self._publish(command, "timed out, completion unconfirmed")
         except AuthError:
             owner.config_entry.async_start_reauth_if_available(owner.hass)
             self._publish(command, "status unavailable, sign in to Chevrolet again")
@@ -207,8 +255,12 @@ class CommandManager:
                 return
             status = await owner.async_apply_status_poll(command, poll)
             # An inconclusive HTTP response still leaves time for a matching push.
+            if self.pending is not pending:
+                return
             if status != CommandStatus.SUBMITTED:
                 self.pending = None
+            if status in (CommandStatus.FAILED, CommandStatus.CANCELED):
+                self.charge_check = None
             self._publish(command, status)
 
     async def _wait_for_status(self, receipt: CommandReceipt, deadline: float) -> CommandPoll | None:

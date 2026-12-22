@@ -369,6 +369,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
         snapshot = self.coordinator.data
         if snapshot is None:
             return None
+        if key == "command_result" and (check := self.coordinator.commands.charge_check):
+            return check.attributes()
         if key == "control_support":
             return {
                 **{command.value: status for command, status in snapshot.capability.controls.items()},
@@ -379,6 +381,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 **snapshot.capability.advertised,
                 "available_commands": snapshot.capability.available_commands(),
                 "unsupported_routes": list(snapshot.capability.unsupported_routes),
+                "missing_routes": list(snapshot.capability.missing_routes),
                 "legacy_actions": [command.value for command in snapshot.capability.legacy_actions],
                 **snapshot.freshness("controls"),
             }

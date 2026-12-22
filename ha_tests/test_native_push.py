@@ -1412,3 +1412,138 @@ async def test_subscription_requires_exact_references_and_recognizes_all_catalog
             assert subscription_reply(delivery, VIN) == reply
             del data["requestId"]
             assert subscription_reply(delivery, VIN) is None
+
+
+@pytest.mark.parametrize("capture", [True, False])
+async def test_target_immediate_reading_and_late_push_do_not_overwrite_each_other(hass, capture):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[Command.SET_LIMIT] = "eligible"
+        now = int(dt_util.utcnow().timestamp()) + 1
+        net.commands.return_value = CommandReceipt(
+            request_id="target-test",
+            readings={"results": [{"utc": now, "tcl": 80, "cmode": "immediate", "soc": 61}]},
+        )
+        await owner.async_send(Command.SET_LIMIT, 90)
+        registry = er.async_get(hass)
+        result = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_command_result")
+        target = registry.async_get_entity_id("number", DOMAIN, f"{VIN}_command_set_limit")
+        assert float(hass.states.get(target).state) == 80
+        assert hass.states.get(result).attributes["verification"] == "different reading"
+        assert hass.states.get(result).attributes["requested_target"] == 90
+        assert owner.data.metrics.charge_mode == "immediate"
+        assert not owner.push.history.records
+        saved = await snapshot_store(hass, entry.entry_id).async_load()
+        assert saved["ev_source"] == "command_response"
+        assert "target-test" not in str(saved)
+        # A new battery reading does not establish the requested target.
+        sample = {"vehicleId": "test-car", "utc": now + 1, "soc": 63}
+        listener.callback(ev_delivery(sample, ref="target-test"), "confirmed", None)
+        await hass.async_block_till_done()
+        assert owner.commands.pending is None
+        assert hass.states.get(result).attributes["verification"] == "different reading"
+        listener.callback(ev_delivery(dict(sample, tcl=90, utc=now + 2)), "measurement", None)
+        await hass.async_block_till_done()
+        assert hass.states.get(result).attributes["verification"] == "observed"
+        assert float(hass.states.get(target).state) == 90
+        for late in ({"utc": now, "tcl": 70}, {"tcl": 70}):
+            await owner.async_apply_command_readings({"results": [late]})
+        assert owner.data.metrics.charge_limit == 90
+        assert owner.data.metrics.battery == 63
+        net.reads.assert_awaited_once_with(VIN)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.runtime_data.data.metrics.charge_limit == 90
+        assert entry.runtime_data.commands.charge_check is None
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_charge_now_button_passive_confirmation_after_poll_deadline(hass, capture):
+    with (
+        network(expected_commands=1) as net,
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0.01),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_TIMEOUT", 0.06),
+        patch.object(VehicleClient, "command_status", AsyncMock(return_value=CommandPoll(CommandStatus.IN_PROGRESS))) as get,
+    ):
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[Command.CHARGE_NOW] = "eligible"
+        owner.async_update_listeners()
+        await hass.async_block_till_done()
+        registry = er.async_get(hass)
+        button = registry.async_get_entity_id("button", DOMAIN, f"{VIN}_command_charge_now")
+        result = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_command_result")
+        net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "fixture-request", "https://example.invalid")
+        owner.push._state("reconnecting")
+        await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+        net.commands.assert_awaited_once_with(VIN, Command.CHARGE_NOW, None)
+        await asyncio.sleep(0.10)
+        checks = get.await_count
+        assert checks > 0
+        await asyncio.sleep(0.03)
+        assert get.await_count == checks and owner.commands.pending is not None
+        owner.push._state("registered", True)
+        reply = subscription_delivery("chargeOverride")
+        reply["data"]["url"] = reply["data"]["url"].replace("/veh/cmd/", "/veh/ev/")
+        listener.callback(reply, "outcome", None)
+        assert owner.commands.pending is None
+        assert owner.command_result == f"Charge now: {CommandStatus.COMPLETED}"
+        assert hass.states.get(result).attributes["verification"] == "awaiting fresh telemetry"
+        assert owner.data.metrics.charge_state is None
+        sample = {"vehicleId": "test-car", "utc": dt_util.utcnow().timestamp() + 1, "soc": 64, "cstate": "ACTIVE"}
+        listener.callback(ev_delivery(sample), "reading", None)
+        await hass.async_block_till_done()
+        assert hass.states.get(result).attributes["verification"] == "observed"
+        assert owner.data.metrics.charge_state == "charging"
+        assert owner.data.metrics.charge_limit is None
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_ev_no_status_link_expires_without_get_or_replay(hass):
+    with (
+        network(expected_commands=1) as net,
+        patch("custom_components.chevy_on_demand.commands.EV_CONFIRMATION_TIMEOUT", 0.04),
+        patch.object(VehicleClient, "command_status", AsyncMock()) as get,
+    ):
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[Command.SET_LIMIT] = "eligible"
+        net.commands.return_value = CommandReceipt(request_id="target-test")
+        await owner.async_send(Command.SET_LIMIT, 80)
+        await asyncio.wait_for(owner.commands.monitor, 1)
+        listener.callback(ev_delivery(ref="target-test"), "late", None)
+        assert owner.commands.pending is None
+        assert "timed out" in owner.command_result
+        assert owner.commands.charge_check.attributes()["verification"] == "unconfirmed"
+        get.assert_not_awaited()
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_charge_now_status_confirms_measurement_without_retry(hass, capture):
+    with (
+        network(expected_commands=1) as net,
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0.01),
+        patch.object(VehicleClient, "command_status", AsyncMock()) as get,
+    ):
+        entry = await login(hass, save_notification_payloads=capture)
+        owner = entry.runtime_data
+        owner.push._state("reconnecting")
+        owner.data.capability.controls[Command.CHARGE_NOW] = "eligible"
+        net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "test", "https://example.invalid")
+        get.return_value = CommandPoll(CommandStatus.COMPLETED, {
+            "commandResponse": {"requestId": "test", "status": "SUCCESS", "body": {
+                "results": [{"utc": dt_util.utcnow().timestamp() + 1, "cstate": "ACTIVE", "cmode": "delayed"}],
+            }},
+        })
+        await owner.async_send(Command.CHARGE_NOW)
+        await asyncio.wait_for(owner.commands.monitor, 1)
+        assert owner.commands.charge_check.attributes()["verification"] == "observed"
+        assert owner.data.metrics.charge_state == "charging"
+        assert owner.data.metrics.charge_mode == "delayed"
+        assert owner.data.metrics.battery == 65
+        assert bool(owner.push.history.records) == capture
+        get.assert_awaited_once()
+        net.reads.assert_awaited_once_with(VIN)
