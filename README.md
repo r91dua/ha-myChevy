@@ -13,7 +13,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Feature | Evidence and limitations |
 | --- | --- |
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
-| Direct push | The test Equinox EV received a successful EV refresh response containing telemetry. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
+| Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
@@ -148,7 +148,11 @@ If registration fails, check outbound HTTPS and Google messaging connectivity on
 
 **GM command catalog** shows advertised commands. **Eligible Home Assistant controls** shows the implemented subset. Depending on eligibility, actions can include locks, climate, horn and lights, liftgate and charging controls. GM can still reject a request.
 
-**Last remote command** uses GM's immediate response. A matching push with the same request reference and an explicit success or failure can resolve a pending command. A new command or reload clears the pending reference. A successful command does not establish current lock or window state.
+**Last remote command** first shows GM's immediate response. With push connected, a matching `SUBS_NOTFN` or `EV_COMMAND_RESPONSE` can resolve a pending request. **Save notification payloads can stay off.** A new command or reload clears the pending reference. A successful command does not establish current lock or window state.
+
+Starting in 0.5.11, silent `SUBS_NOTFN` notifications can confirm door or trunk locks and unlocks, climate start and stop, horn and light controls, charging stop and charge limit changes. GM may send different formats or no push for some controls. HA checks the VIN, action, exact request ID and final status. It reads the request ID from the GM history URL locally and never opens that link.
+
+To verify a response, check **Diagnostic → Notification history**. A recognized final reply for this vehicle shows `kind: command_response`, `command_status` and, when identifiable, `command`. A history entry can describe a command sent elsewhere. Only a match to HA's pending request changes **Last remote command**.
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 

@@ -870,7 +870,8 @@ async def test_replaced_command_cannot_confirm_successor_but_can_supply_new_read
         net.reads.assert_awaited_once_with(VIN)
 
 
-async def test_pending_command_only_checks_status_while_disconnected(hass):
+@pytest.mark.parametrize("delivery", ["ev", "subscription"])
+async def test_pending_command_only_checks_status_while_disconnected(hass, delivery):
     checked = asyncio.Event()
 
     async def pending(*args, can_check):
@@ -908,9 +909,10 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
         await asyncio.sleep(0.04)
         status.assert_awaited_once_with(VIN, net.commands.return_value, can_check=coordinator.push.disconnected.is_set)
         assert coordinator.commands.pending.deadline == deadline
-        listener.callback(ev_delivery(ref="wrong-request"), "wrong", None)
+        make_reply = subscription_delivery if delivery == "subscription" else ev_delivery
+        listener.callback(make_reply(ref="wrong-request"), "wrong", None)
         assert "in progress" in coordinator.command_result
-        listener.callback(ev_delivery(ref="expected"), "confirmed", None)
+        listener.callback(make_reply(ref="expected"), "confirmed", None)
         assert coordinator.command_result == "Lock doors: completed (GM reported)"
         coordinator.push._state("reconnecting")
         await asyncio.sleep(0.03)
@@ -934,6 +936,7 @@ async def test_connected_timeout_never_polls_and_ignores_late_confirmation(hass)
         await coordinator.async_send(Command.LOCK)
         await asyncio.wait_for(coordinator.commands.monitor, 1)
         listener.callback(ev_delivery(ref="expected"), "late", None)
+        listener.callback(subscription_delivery(ref="expected"), "late-subscription", None)
         assert "completion unconfirmed" in coordinator.command_result
         status.assert_not_awaited()
         assert not coordinator.push.history.save_payloads
@@ -1264,3 +1267,148 @@ async def test_mixed_history_respects_source_and_preserves_legacy_redactions():
     assert Notification.restore(full, save_payloads=False).payload is None
     status = {**full, "source": "status_poll"}
     assert Notification.restore(status, save_payloads=True).payload["vin"] == REDACTED
+
+
+def subscription_delivery(action="lockDoor", ref="fixture-request", status="SUCCESS", **fields):
+    """Synthetic subscription notification with a GM history reference, never fetched."""
+    url = f"https://na-mobile-api.gm.com:443/veh/cmd/v3/history/{action}/requests/{ref}"
+    return {"data": {
+        "eventCode": "SUBS_NOTFN", "serviceCode": "SILENT_PUSH", "vin": VIN,
+        "type": action, "url": url, "status": status, "moreInfo": "true",
+        "messageId": "fixture-message", "routeTo": "Dashboard", **fields,
+    }}
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize(("command", "action"), [
+    (Command.LOCK, "lockDoor"), (Command.UNLOCK, "unlockDoor"),
+    (Command.START, "start"), (Command.START, "remotePreConditionEvStart"),
+    (Command.STOP, "cancelStart"), (Command.HONK, "alert"), (Command.FLASH, "alert"),
+    (Command.STOP_ALERT, "cancelAlert"), (Command.LOCK_TRUNK, "lockTrunk"),
+    (Command.UNLOCK_TRUNK, "unlockTrunk"), (Command.STOP_CHARGING, "performStopCharging"),
+    (Command.SET_LIMIT, "evTargetChargeLevelUpdate"),
+])
+async def test_subscription_completes_all_controls_without_a_read(hass, command, action, capture):
+    with (
+        network(expected_commands=1) as net,
+        patch.object(VehicleClient, "command_status", AsyncMock()) as status_get,
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0.01),
+    ):
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[command] = "eligible"
+        before = owner.data.as_cache()
+        net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "fixture-request", "https://example.invalid")
+        await owner.async_send(command, 80 if command == Command.SET_LIMIT else None)
+        assert owner.commands.pending is not None
+        delivery = subscription_delivery(action)
+        listener.callback(delivery, "delivery", None)
+        await hass.async_block_till_done()
+        assert owner.commands.pending is None and owner.commands.monitor is None
+        assert owner.command_result == f"{command}: {CommandStatus.COMPLETED}"
+        registry = er.async_get(hass)
+        entity = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_command_result")
+        assert hass.states.get(entity).state == owner.command_result
+        history = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+        row = hass.states.get(history).attributes["notifications"][0]
+        assert row["kind"] == "command_response" and row["command"] == command.value
+        assert row["command_status"] == CommandStatus.COMPLETED.value
+        assert not row["refresh_triggered"] and row.get("payload") == (delivery if capture else None)
+        assert owner.data.as_cache() == before
+        assert len(events) == 1 and events[0].data["kind"] == "command_response"
+        assert "fixture-request" not in str(events) and VIN not in str(events)
+        listener.callback(subscription_delivery(action, status="FAILED"), "late", None)
+        assert owner.command_result == f"{command}: {CommandStatus.COMPLETED}"
+        if not capture:
+            assert "fixture-request" not in str([item.stored() for item in owner.push.history.records])
+        status_get.assert_not_awaited()
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("SUCCESS", CommandStatus.COMPLETED), ("FAILED", CommandStatus.FAILED),
+    ("CANCELLED", CommandStatus.CANCELED), ("PARTIAL_SUCCESS", CommandStatus.PARTIAL_SUCCESS),
+])
+async def test_early_subscription_matches_action_and_receipt_on_non_ev(hass, raw, expected):
+    with network(expected_commands=1) as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.is_electric = False
+        owner.data.capability.controls[Command.LOCK] = "eligible"
+
+        async def submit(*args):
+            listener.callback(subscription_delivery("unlockDoor", status="ERROR"), "wrong-type", None)
+            listener.callback(subscription_delivery(status=raw), "matching", None)
+            listener.callback(subscription_delivery(status="FAILED"), "repeat", None)
+            return CommandReceipt(request_id="fixture-request")
+
+        net.commands.side_effect = submit
+        if expected in (CommandStatus.FAILED, CommandStatus.CANCELED):
+            with pytest.raises(HomeAssistantError):
+                await owner.async_send(Command.LOCK)
+        else:
+            await owner.async_send(Command.LOCK)
+        assert owner.command_result == f"Lock doors: {expected}"
+        assert owner.commands.pending is None and not owner.push.history.save_payloads
+
+
+async def test_subscription_rejects_unmatched_or_ambiguous_payloads_and_never_replays(hass):
+    with network(expected_commands=1) as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[Command.LOCK] = "eligible"
+        net.commands.return_value = CommandReceipt(request_id="fixture-request")
+        await owner.async_send(Command.LOCK)
+        pending = owner.commands.pending
+        valid = subscription_delivery()["data"]["url"]
+        for index, fields in enumerate([
+            {"action": "unlockDoor"}, {"type": "unlockDoor"}, {"ref": "fixture-request-suffix"},
+            {"vin": VIN[:-1] + "8"}, {"vin": ""}, {"status": "PENDING"},
+            {"status": "UNRECOGNIZED"}, {"status": None}, {"type": []}, {"error": "error"},
+            {"requestId": "conflicting"}, {"eventCode": "other"}, {"serviceCode": "other"},
+            {"url": None}, {"url": []}, {"url": valid.replace("https:", "http:")},
+            {"url": valid.replace(".com:443", ".com.example.invalid:443")},
+            {"url": valid.replace(":443", ":444")}, {"url": valid.replace("lockDoor", "unlockDoor")},
+            {"url": valid + "?requestId=other"}, {"url": valid + "#fragment"},
+            {"url": valid + "/extra"}, {"url": valid.replace("fixture-", "%66ixture-")},
+        ]):
+            listener.callback(subscription_delivery(**fields), f"bad-{index}", None)
+            assert owner.commands.pending is pending
+            assert "unconfirmed" in owner.command_result
+        listener.callback(subscription_delivery(), "correct", None)
+        assert owner.command_result == "Lock doors: completed (GM reported)"
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        restored = entry.runtime_data
+        assert restored.command_result is None and restored.commands.pending is None
+        row = restored.push.history.records[0].public()
+        assert row["command_status"] == CommandStatus.COMPLETED and "payload" not in row
+        saved = await history_store(hass, entry).async_load()
+        for secret in (VIN, "fixture-request", "fixture-message", "https://"):
+            assert secret not in str(saved)
+        net.reads.assert_awaited_once_with(VIN)
+
+
+async def test_subscription_requires_exact_references_and_recognizes_all_catalog_aliases():
+    from custom_components.chevy_on_demand.command_push import subscription_reply
+    from custom_components.chevy_on_demand.vehicle import COMMAND_NAMES
+
+    for command in Command:
+        for action in COMMAND_NAMES[command]:
+            delivery = subscription_delivery(action)
+            reply = subscription_reply(delivery, VIN)
+            assert reply.matches(command, "fixture-request")
+            assert not reply.matches(command, "fixture")
+            data = delivery["data"]
+            data["url"] = data["url"].replace(":443", "")
+            assert subscription_reply(delivery, VIN) == reply
+            data["requestId"] = reply.request_id
+            assert subscription_reply(delivery, VIN) == reply
+            del data["url"]
+            assert subscription_reply(delivery, VIN) == reply
+            del data["requestId"]
+            assert subscription_reply(delivery, VIN) is None

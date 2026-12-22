@@ -16,6 +16,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .command_push import CommandReply
 from .commands import CommandManager
 from .ev_metrics import Metrics, merge_ev_record, reported_time
 from .ev_push import EVResponse
@@ -379,4 +380,5 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 self._ev_query = None
                 self.async_update_listeners()
             return
-        self.commands.confirm(reply.ref, reply.success)
+        status = CommandStatus.COMPLETED if reply.success else CommandStatus.FAILED
+        self.commands.confirm(CommandReply(reply.ref, status))

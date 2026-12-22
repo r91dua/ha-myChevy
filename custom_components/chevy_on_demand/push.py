@@ -14,6 +14,7 @@ from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .command_push import CommandReply, subscription_reply
 from .ev_push import ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
@@ -240,17 +241,24 @@ class PushManager:
 
     @callback
     def _receive(self, payload, persistent_id, context):
-        """Keep push events metadata-only. Matching alerts can request reads only."""
+        """Process the original delivery and expose only metadata on the event bus."""
         fingerprint = sha256(persistent_id.encode()).hexdigest() if persistent_id else None
         if fingerprint:
             if fingerprint in self._seen:
                 return
             self._seen.append(fingerprint)
         kind, match = classify(payload, self.vehicle)
+        # Subscription replies also cover non-EVs. Verify the original
+        # message before any history filtering, even when capture is off.
+        subscription = subscription_reply(payload, self.coordinator.vin) if match == "matched" else None
+        if subscription:
+            kind = "command_response"
         alert = notification_type(payload)
         now = dt_util.utcnow()
         stamp = now.isoformat()
         item = Notification(stamp, kind, alert, match, self._refresh_plan(kind, match), fingerprint)
+        if subscription:
+            self._handle_subscription(item, subscription)
         self.history.add(item, payload)
         self.attributes.update(messages=self.attributes["messages"] + 1, last_kind=kind, vehicle_match=match,
                                last_alert_type=alert, last_received=stamp)
@@ -259,8 +267,8 @@ class PushManager:
         self.hass.bus.async_fire(EVENT, {"kind": kind, "vehicle_match": match, "alert_type": alert,
                                          "entity_id": self.entity_id, "config_entry_id": self.entry.entry_id})
         # Read the original delivery only. History may be disabled or filtered.
-        if (self._enabled and not self.hass.is_stopping and self.coordinator.is_electric is not False
-                and kind == "command_response" and match == "matched"):
+        if (not subscription and self._enabled and not self.hass.is_stopping
+                and self.coordinator.is_electric is not False and kind == "command_response" and match == "matched"):
             vin = self.coordinator.vin
             reply = ev_response(payload, vin, self.coordinator.client.known_ev_id(vin), now)
             if reply and reply.ref:
@@ -274,6 +282,19 @@ class PushManager:
         if item.refresh_result == "pending":
             self._next_read = monotonic() + 60
             self.entry.async_create_task(self.hass, self._read_stored(item), "Chevrolet alert data read")
+
+    def _handle_subscription(self, item: Notification, subscription: CommandReply) -> None:
+        """Keep the reported outcome in history even if another client sent the command."""
+        item.command_status = subscription.status.value
+        command = None
+        if self._enabled and not self.hass.is_stopping:
+            command = self.coordinator.commands.confirm(subscription)
+        # The exact pending request disambiguates a shared action. Without
+        # it, label only actions with a unique name in our command catalog.
+        if command is None and subscription.actions and len(subscription.actions) == 1:
+            command = next(iter(subscription.actions))
+        if command is not None:
+            item.command = command.value
 
     async def _apply_telemetry(self, item, fields):
         try:

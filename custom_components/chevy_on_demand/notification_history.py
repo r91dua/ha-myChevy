@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from .notifications import EV_TYPES
 from .payload import captured_payload, firebase_payload
 from .storage import history_store
-from .vehicle import Command
+from .vehicle import Command, CommandStatus
 
 _LOGGER = logging.getLogger(__name__)
 LIMIT = 50
@@ -31,6 +31,7 @@ class Notification:
     telemetry_result: str | None = None
     source: str = "firebase"
     command: str | None = None
+    command_status: str | None = None
 
     def stored(self):
         """Exclude the optional field entirely when capture is disabled."""
@@ -45,6 +46,8 @@ class Notification:
             del row["telemetry_result"]
         if self.command is None:
             del row["command"]
+        if self.command_status is None:
+            del row["command_status"]
         return row
 
     def public(self):
@@ -64,6 +67,8 @@ class Notification:
             row["telemetry_result"] = self.telemetry_result
         if self.command is not None:
             row["command"] = self.command
+        if self.command_status is not None:
+            row["command_status"] = self.command_status
         return row
 
     @classmethod
@@ -85,6 +90,7 @@ class Notification:
             if (stamp.tzinfo is None or stamp.isoformat() != item.received_at
                     or item.source not in {"firebase", "status_poll"}
                     or (item.command is not None and item.command not in Command)
+                    or (item.command_status is not None and item.command_status not in CommandStatus)
                     or item.kind not in {"charging_hint", "command_response", "other"}
                     or (item.alert_type is not None and item.alert_type not in EV_TYPES)
                     or item.vehicle_match not in {"matched", "unidentified", "other"}

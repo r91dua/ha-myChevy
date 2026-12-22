@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .command_push import CommandReply
 from .http import AuthError, CloudError
 from .storage import DOMAIN
 from .vehicle import (
@@ -52,7 +53,7 @@ class CommandManager:
         self.result: str | None = None
         self.pending: PendingCommand | None = None
         self.monitor: asyncio.Task[None] | None = None
-        self._early_replies: dict[str, bool] | None = None
+        self._early_replies: list[CommandReply] | None = None
 
     def _publish(self, command: Command, status: str) -> None:
         self.result = f"{command}: {status}"
@@ -79,7 +80,7 @@ class CommandManager:
             self.cancel()
             # Submission and every disconnect share one budget, even if push flaps.
             deadline = monotonic() + COMMAND_STATUS_TIMEOUT
-            early: dict[str, bool] = {}
+            early: list[CommandReply] = []
             self._early_replies = early
             try:
                 receipt = await self._submit(command, level)
@@ -135,16 +136,16 @@ class CommandManager:
         return status
 
     def _accept_receipt(
-        self, command: Command, receipt: CommandReceipt, early: dict[str, bool], deadline: float
+        self, command: Command, receipt: CommandReceipt, early: list[CommandReply], deadline: float
     ) -> None:
         status = receipt.status
         if status in {CommandStatus.SUBMITTED, CommandStatus.IN_PROGRESS}:
             request_id = receipt.request_id
-            if request_id and request_id in early:
-                status = CommandStatus.COMPLETED if early[request_id] else CommandStatus.FAILED
-            else:
+            reply = next((r for r in early if request_id and r.matches(command, request_id)), None)
+            if reply is None or monotonic() > deadline:
                 self._track(command, receipt, deadline)
                 return
+            status = reply.status
         self._publish(command, status)
         if status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
             raise HomeAssistantError(f"Command {status}.")
@@ -163,22 +164,25 @@ class CommandManager:
                 return
         self._publish(command, "accepted, completion unconfirmed")
 
-    def confirm(self, ref: str, success: bool) -> None:
-        """Apply a matched push without assuming anything about physical vehicle state."""
+    def confirm(self, reply: CommandReply) -> Command | None:
+        """Resolve only the live request. An acknowledgement is not a physical state."""
         if self._early_replies is not None:
-            # Push can beat the POST response that tells us which ID to match.
-            # Retain only the first outcome per ID until that POST returns.
-            if len(self._early_replies) < _MAX_EARLY_REPLIES:
-                self._early_replies.setdefault(ref, success)
-            return
+            # Push can beat the POST receipt. Keep a bounded, ordered buffer so
+            # a different action with the same ID cannot mask the first valid reply.
+            if len(self._early_replies) < _MAX_EARLY_REPLIES and reply not in self._early_replies:
+                self._early_replies.append(reply)
+            return None
         pending = self.pending
         if pending is None:
-            return
+            return None
         if monotonic() > pending.deadline:
             self.pending = None
-        elif pending.request_id == ref:
-            self.cancel()
-            self._publish(pending.command, CommandStatus.COMPLETED if success else CommandStatus.FAILED)
+            return None
+        if not reply.matches(pending.command, pending.request_id):
+            return None
+        self.cancel()
+        self._publish(pending.command, reply.status)
+        return pending.command
 
     async def _monitor(self, pending: PendingCommand, receipt: CommandReceipt) -> None:
         owner = self.coordinator

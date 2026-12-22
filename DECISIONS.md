@@ -1,10 +1,12 @@
 # Decisions behind vehicle updates
 
-This experimental integration has been tried on one 2025 Chevrolet Equinox EV. A successful EV refresh produced a silent push with telemetry. Unsolicited alerts, delivery alongside a phone and behavior on other vehicles remain unverified. The disconnected status payload formats are covered by simulated responses. See the [architecture](ARCHITECTURE.md) for implementation paths.
+This experimental integration has been tried on one 2025 Chevrolet Equinox EV. A successful EV refresh produced a silent push with telemetry. A door lock produced a silent `SUBS_NOTFN` with a GM command history URL and a success status. Other subscription actions and request matching have only been tested with fixtures. Unsolicited alerts, delivery alongside a phone and behavior on other vehicles remain unverified. The disconnected status payload formats are covered by simulated responses. See the [architecture](ARCHITECTURE.md) for implementation paths.
 
 ## Separate a command outcome from a measurement
 
 A matching `EV_COMMAND_RESPONSE` with `SILENT_PUSH` carries a `silentContent` object, sometimes JSON encoded. Decode at most two layers. Require a matching vehicle, an explicit boolean outcome and an exact pending reference to resolve a control. An early reply can precede the POST receipt, so temporarily keep a bounded set of outcomes and match when the ID is known. A new command replaces the previous pending reference.
+
+A `SUBS_NOTFN` can confirm all supported controls when GM supplies an explicit final status, a matching action and the exact live request ID. Accept a direct request ID or extract it from the validated GM history path. If both are present, require agreement. A push URL is data only. Never follow it or match a transport message ID. Horn and lights share an action, so only the pending request disambiguates them. A notification from another client can appear in history without completing an HA request. The history summary uses fixed command and status labels even with payload capture disabled.
 
 A successful lock request describes what GM reported about a command. Current lock and window positions require independent measurements. Likewise, valid EV measurements can update sensors even when no command is pending. A successful EV refresh acknowledgement without readings is insufficient to complete that read via push.
 
