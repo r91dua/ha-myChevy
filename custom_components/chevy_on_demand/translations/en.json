@@ -1,0 +1,81 @@
+{
+  "title": "Chevrolet On Demand",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sign in to Chevrolet",
+        "description": "[Open GM sign-in]({url}) in your regular browser and finish sign-in and MFA there. Copy the full `msauth.com.gm.mychevrolet://auth` callback from that same attempt into the hidden field below.",
+        "data": {"redirect": "Authorization callback"}
+      },
+      "reauth_confirm": {
+        "title": "Reconnect Chevrolet",
+        "description": "[Open GM sign-in]({url}) and sign in with the original account. Paste the full callback for this attempt into the hidden field below.",
+        "data": {"redirect": "Authorization callback"}
+      },
+      "retry": {
+        "title": "Retry vehicle discovery",
+        "description": "Vehicle discovery stopped. {status}. Submit to retry using this session."
+      },
+      "vehicle": {
+        "title": "Select a vehicle",
+        "description": "Home Assistant reads the vehicle once after you add it. Choose how often to read it after that and how to display its readings.",
+        "data": {
+          "vin": "Vehicle",
+          "push_enabled": "Enable GM push notifications",
+          "read_on_charge": "Read vehicle data after charging alerts",
+          "poll_interval_minutes": "Polling interval (0 for on demand)",
+          "distance_unit": "Distance (range and odometer)",
+          "pressure_unit": "Tire pressure",
+          "temperature_unit": "Temperature",
+          "efficiency_unit": "EV energy efficiency"
+        },
+        "data_description": {
+          "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
+          "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
+          "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
+        }
+      }
+    },
+    "error": {
+      "invalid_callback": "GM rejected sign-in, or the callback expired or belongs to another attempt. Check the current sign-in link.",
+      "cannot_connect": "GM did not return a usable response.",
+      "cannot_save": "Home Assistant could not save the local GM session.",
+      "invalid_poll_interval": "Enter a whole number of minutes, or 0 for on demand.",
+      "invalid_vehicle": "Select a vehicle from this account."
+    },
+    "abort": {
+      "already_configured": "This Chevrolet account is already configured.",
+      "sign_in_unavailable": "Home Assistant could not load the GM sign-in service.",
+      "invalid_account": "GM did not return a verified account identity.",
+      "access_denied": "GM did not authorize this session to read the garage.",
+      "wrong_account": "This sign-in does not authorize the originally selected vehicle.",
+      "no_vehicles": "GM did not list any authorized vehicles on this account.",
+      "reauth_successful": "The Chevrolet session has been renewed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Push notifications, polling and display units",
+        "description": "Choose units for the vehicle’s sensors. Automatic uses the integration and Home Assistant defaults.",
+        "data": {
+          "push_enabled": "Enable GM push notifications",
+          "read_on_charge": "Read vehicle data after charging alerts",
+          "poll_interval_minutes": "Polling interval (0 for on demand)",
+          "distance_unit": "Distance (range and odometer)",
+          "pressure_unit": "Tire pressure",
+          "temperature_unit": "Temperature",
+          "efficiency_unit": "EV energy efficiency"
+        },
+        "data_description": {
+          "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
+          "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
+          "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
+        }
+      }
+    },
+    "error": {
+      "invalid_poll_interval": "Enter a whole number of minutes, or 0 for on demand."
+    }
+  }
+}

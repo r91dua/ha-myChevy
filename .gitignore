@@ -1,0 +1,37 @@
+# A live HA configuration and its backups must stay out of source control.
+.storage/
+.cloud/
+.homeassistant/
+*.db*
+*.sqlite*
+*.log*
+*.tar*
+*.zip
+*.bak
+backups/
+reports/
+configuration.yaml
+secrets.yaml
+automations.yaml
+*.local.*
+.env
+.env.*
+*.token
+*.key
+*.pem
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+google-services.json
+*.apk
+*.har
+
+# Local development
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.ruff_cache/

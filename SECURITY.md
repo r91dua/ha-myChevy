@@ -1,0 +1,26 @@
+# Security and privacy
+
+This integration can send real vehicle commands. Use an account and vehicle you are authorized to manage. Restrict access to HA, its network, automations, dashboards and voice assistants. Use a protected connection for sign-in. Check who can access location data and operate remote controls.
+
+## What is stored
+
+| Data | Handling |
+| --- | --- |
+| GM password and MFA | Entered on GM's sign-in page. The integration does not request or save them. The one-time callback is sensitive. |
+| GM session | Short-lived access tokens stay in memory. To reconnect after restarts the integration saves the refresh token and account subject in a private HA store. |
+| Vehicle and device | HA config entries and registries contain vehicle identifiers, a generated device ID, options and an account identifier derived from the login subject. |
+| Push receiver | A separate private HA store holds installation-specific Google credentials, receiver keys, destination token when available and registration status. The destination is sent to GM along with the account email and this device's identity during enrollment. |
+| Readings | The local snapshot can include last reported GPS coordinates, vehicle health and supported controls. HA history, logs, dashboards, automations and backups can retain data independently. |
+| Notification history | Up to 50 classified alerts with timestamps, vehicle match, refresh outcome and a private deduplication fingerprint. Raw message bodies, VINs and receiver tokens are excluded from the history sensor and push events. |
+
+The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
+
+## Client settings and account separation
+
+The repository includes the shared OAuth client identifiers and the Firebase Android app settings from myChevrolet 8.24.0 for automatic registration. [Firebase documents the role of client API keys](https://firebase.google.com/docs/projects/api-keys). GM manages the project and its restrictions. This project cannot verify those restrictions or guarantee continued access. No personal login, service account, server key or pre-registered receiver is required in the source.
+
+Enabling push creates a separate destination on your GM account. The integration targets only its own device ID. GM's behavior with multiple receivers is unverified. Turning push off pauses listening and keeps the saved registration. Removing the config entry requests removal of the matching HA destination at GM and clears the integration's local stores. That remote request can fail if the session has expired or GM is unavailable. Check GM notification settings afterward. Independently retained backups and Recorder history may remain.
+
+## Reporting problems
+
+Use private vulnerability reporting on GitHub if it is available. Otherwise, ask for a private contact method without posting sensitive details. For ordinary bug reports, include the HA version, integration version, vehicle model and a sanitized description. Never post a callback, access or refresh token, VIN, email, location, raw alert, network capture, receiver export, config directory or backup. Use synthetic fixtures in tests.

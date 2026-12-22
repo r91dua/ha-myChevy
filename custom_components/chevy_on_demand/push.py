@@ -1,0 +1,247 @@
+"""One independent, persistent push receiver per Chevrolet config entry."""
+
+import asyncio
+import json
+import logging
+import re
+from collections import deque
+from contextlib import suppress
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic
+
+from firebase_messaging import FcmPushClient
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
+
+from .google_receiver import firebase_settings, google_receiver
+from .http import CloudError
+from .notification_history import Notification, NotificationHistory
+from .notifications import classify, digest, notification_type
+from .push_api import Notifications
+from .storage import push_store
+
+_LOGGER = logging.getLogger(__name__)
+CONF_PUSH = "push_enabled"
+CONF_READ = "read_on_charge"
+VERIFY_PUSH = "verify_push"
+EVENT = "chevy_push_received"
+
+
+def load_receiver(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    vehicle = data["vehicle"]
+    if not isinstance(vehicle, str) or not re.fullmatch("[a-f0-9]{64}", vehicle):
+        raise ValueError
+    credentials = {}
+    for section, fields in (("gcm", ("android_id", "security_token", "app_id")),
+                            ("keys", ("private", "secret"))):
+        credentials[section] = {key: data[section][key] for key in fields}
+        if not all(isinstance(v, str) and v for v in credentials[section].values()):
+            raise ValueError
+    return vehicle, credentials
+
+
+def belongs_to(record, entry):
+    return (isinstance(record, dict) and record.get("device") == entry.data["device_id"]
+            and record.get("account") == entry.unique_id and record.get("vehicle") == digest(entry.data["vin"]))
+
+
+class PushManager:
+    """Own one listener and serialize enable, reload and shutdown for this entry."""
+
+    def __init__(self, hass, entry, coordinator):
+        self.hass = hass
+        self.entry = entry
+        self.coordinator = coordinator
+        self.store = push_store(hass, entry)
+        self.vehicle = digest(coordinator.vin)
+        self.history = NotificationHistory(hass, entry, self.vehicle)
+        self.attributes = {"registration": "disabled", "messages": 0}
+        self.connected = False
+        self.entity_id = None
+        self.notify = None
+        self.task = None
+        self._seen = deque(maxlen=256)
+        self._next_read = 0.0
+        self._lock = asyncio.Lock()
+        self._enabled = False
+
+    def _state(self, status, connected=False):
+        self.attributes["registration"] = status
+        self.connected = connected
+        if self.notify:
+            self.notify()
+
+    async def configure(self, *, verify=False, stop=False):
+        async with self._lock:
+            enabled = not stop and self.entry.options.get(CONF_PUSH, False)
+            if self._enabled == enabled and not verify:
+                return
+            self._enabled = enabled
+            if self.task and not self.task.done():
+                self.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.task
+            self.task = None
+            if not enabled:
+                self._state("disabled")
+                return
+            self.task = self.entry.async_create_background_task(
+                self.hass, self._run(verify), "Chevrolet push receiver"
+            )
+
+    def _preferences(self, prefs):
+        self.attributes.update(gm_device_listed=prefs.present, charging_alerts=prefs.charging)
+
+    def _restore_preferences(self, record):
+        saved = record.get("preferences", {})
+        for key in ("gm_device_listed", "charging_alerts"):
+            value = saved.get(key)
+            self.attributes[key] = value if isinstance(value, bool) else None
+
+    async def _prepare(self, verify):
+        record = await self.store.async_load()
+        if record is not None and not belongs_to(record, self.entry):
+            raise CloudError(reason="receiver_identity")
+        if record and record.get("registered") and not verify:
+            self._restore_preferences(record)
+            return record["credentials"]
+
+        api = Notifications(self.coordinator.client, self.coordinator.vin)
+        self._state("checking_gm")
+        try:
+            prefs = await api.lookup()
+        except CloudError as error:
+            # A temporary preference outage must not strand an existing listener.
+            if (record and record.get("registered")
+                    and (error.status == 429 or error.status >= 500 or error.reason == "transport")):
+                self.attributes.update(gm_device_listed=None, charging_alerts=None)
+                return record["credentials"]
+            raise
+        self._preferences(prefs)
+        if not record:
+            record = {"device": api.device, "account": self.entry.unique_id, "vehicle": self.vehicle}
+            if prefs.present:
+                # The standalone receiver was exported without an FCM token.
+                try:
+                    vehicle, creds = await self.hass.async_add_executor_job(
+                        load_receiver, self.hass.config.path("chevy_push.local.json")
+                    )
+                except FileNotFoundError:
+                    pass
+                else:
+                    if vehicle == self.vehicle:
+                        record.update(credentials=creds, registered=True)
+        if "credentials" not in record or (not prefs.present and not record["credentials"].get("token")):
+            self._state("registering_google")
+            record.update(credentials=await google_receiver(), registered=False)
+            # Persist before POST. An interrupted enrollment must retry the same destination.
+            await self.store.async_save(record.copy())
+        if not record.get("registered") or not prefs.present:
+            self._state("registering_gm")
+            await api.register(record["credentials"]["token"])
+            record["registered"] = True
+            await self.store.async_save(record.copy())
+            self._state("verifying_gm")
+            try:
+                self._preferences(await api.lookup())
+            except Exception:
+                self.attributes.update(gm_device_listed=None, charging_alerts=None)
+                _LOGGER.warning("GM accepted the Chevrolet receiver but preference verification failed")
+        record["preferences"] = {key: self.attributes[key] for key in ("gm_device_listed", "charging_alerts")}
+        await self.store.async_save(record)
+        return record["credentials"]
+
+    async def _run(self, verify):
+        if {"chevy_push.binary_sensor", "binary_sensor.chevy_push"} & self.hass.config.components:
+            self._state("standalone_listener_active")
+            return
+        self._state("loading")
+        try:
+            credentials = await self._prepare(verify)
+        except Exception as err:
+            # Never expose response bodies, notification contents or credentials in HA.
+            step = self.attributes["registration"]
+            self._state(f"{step}_failed")
+            _LOGGER.warning("Chevrolet push failed at %s (%s). Vehicle reads remain available",
+                            step, type(err).__name__)
+            return
+        while True:
+            self._state("registered")
+            client = FcmPushClient(self._receive, firebase_settings(), credentials)
+            try:
+                await client.start()
+                while client.do_listen and client.tasks and not any(t.done() for t in client.tasks):
+                    if self.connected != client.is_started():
+                        self._state("registered", client.is_started())
+                    await asyncio.sleep(2)
+            except Exception:
+                _LOGGER.warning("Chevrolet push listener disconnected")
+            finally:
+                # A remote TLS close may take 30 seconds. Bound shutdown on HA reload.
+                writer = client.writer
+                await client.stop()
+                if client.tasks:
+                    _, pending = await asyncio.wait(client.tasks, timeout=2)
+                    if pending and writer:
+                        writer.transport.abort()
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*client.tasks, return_exceptions=True)
+            self._state("reconnecting")
+            await asyncio.sleep(300)
+
+    async def async_restore_history(self):
+        await self.history.async_load()
+        self._seen.extend(row.fingerprint for row in reversed(self.history.records) if row.fingerprint)
+
+    def _refresh_plan(self, kind, match):
+        if kind != "charging_hint" or self.coordinator.is_electric is False:
+            return "not_applicable"
+        if match != "matched":
+            return "different_vehicle" if match == "other" else "unidentified_vehicle"
+        if not self.entry.options.get(CONF_READ, True):
+            return "disabled"
+        if self.hass.is_stopping:
+            return "stopping"
+        if monotonic() < self._next_read:
+            return "cooldown"
+        return "pending"
+
+    @callback
+    def _receive(self, payload, persistent_id, context):
+        """Publish fixed labels only. A matching alert can trigger a read, never a command."""
+        fingerprint = sha256(persistent_id.encode()).hexdigest() if persistent_id else None
+        if fingerprint:
+            if fingerprint in self._seen:
+                return
+            self._seen.append(fingerprint)
+        kind, match = classify(payload, self.vehicle)
+        alert = notification_type(payload)
+        stamp = dt_util.utcnow().isoformat()
+        item = Notification(stamp, kind, alert, match, self._refresh_plan(kind, match), fingerprint)
+        self.history.add(item)
+        self.attributes.update(messages=self.attributes["messages"] + 1, last_kind=kind, vehicle_match=match,
+                               last_alert_type=alert, last_received=stamp)
+        if self.notify:
+            self.notify()
+        self.hass.bus.async_fire(EVENT, {"kind": kind, "vehicle_match": match, "alert_type": alert,
+                                         "entity_id": self.entity_id, "config_entry_id": self.entry.entry_id})
+        if item.refresh_result == "pending":
+            self._next_read = monotonic() + 60
+            self.entry.async_create_task(self.hass, self._read_stored(item), "Chevrolet alert data read")
+
+    async def _read_stored(self, item):
+        outcome = "failed"
+        try:
+            status = await self.coordinator.async_read_now()
+            outcome = "partial" if status == "Partial" else "completed"
+        except asyncio.CancelledError:
+            outcome = "interrupted"
+            raise
+        except HomeAssistantError:
+            _LOGGER.warning("Chevrolet alert read unavailable, busy or rate limited")
+        finally:
+            self.history.finish(item, outcome)

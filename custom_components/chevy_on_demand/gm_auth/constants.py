@@ -1,0 +1,11 @@
+"""Public GM OAuth client registration and endpoints."""
+
+CLIENT_ID = "3ff30506-d242-4bed-835b-422bf992622e"
+AUTH_REDIRECT_URI = "msauth.com.gm.mychevrolet://auth"
+AUTH_HOST = "custlogin.gm.com"
+POLICY = "b2c_1a_seamless_mobile_signuporsignin"
+OIDC_ISSUER = "https://custlogin.gm.com/948f443d-b588-482a-8ffa-2e49ee13689a/v2.0/"
+DISCOVERY_URL = f"https://{AUTH_HOST}/gmb2cprod.onmicrosoft.com/{POLICY}/v2.0/.well-known/openid-configuration"
+SCOPE_STRING = f"https://gmb2cprod.onmicrosoft.com/{CLIENT_ID}/Test.read openid profile offline_access"
+GM_TOKEN_ENDPOINT = "https://na-mobile-api.gm.com/sec/authz/v3/oauth/token"
+GM_TOKEN_SCOPE = "onstar gmoc user msso"

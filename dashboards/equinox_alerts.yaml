@@ -1,0 +1,41 @@
+title: Equinox alerts
+views:
+  - title: Notifications
+    path: history
+    type: panel
+    cards:
+      - type: vertical-stack
+        cards:
+          - type: entities
+            title: 2025 Chevrolet Equinox EV
+            show_header_toggle: false
+            entities:
+              - entity: binary_sensor.2025_chevrolet_equinox_ev_push_connection
+                name: Push connection
+              - entity: sensor.2025_chevrolet_equinox_ev_notification_history
+                name: Saved notifications
+          - type: markdown
+            title: Notification history
+            content: |
+              {% set history = 'sensor.2025_chevrolet_equinox_ev_notification_history' %}
+              {% set rows = state_attr(history, 'notifications') %}
+              {% set labels = {'charging.started': 'Charging started', 'completed': 'Charging completed', 'aborted': 'Charging interrupted', 'discharging': 'Energy discharge', 'pnc.failure': 'Plug and Charge failure', 'plugin': 'Plug-in reminder', 'public.session': 'Public charging session', 'general.info': 'General information', 'general.news': 'General news', 'general.alert': 'General alert', 'charging_hint': 'Charging alert', 'command_response': 'Command response', 'other': 'Other notification'} %}
+              {% set vehicles = {'matched': 'This Equinox', 'other': 'Different or multiple vehicles', 'unidentified': 'Vehicle unidentified'} %}
+              {% set results = {'pending': 'Reading vehicle data…', 'completed': 'Vehicle data read', 'partial': 'Partial data read', 'failed': 'Data read failed or unavailable', 'interrupted': 'Data read interrupted', 'disabled': 'Automatic reads off', 'cooldown': 'Skipped during cooldown', 'not_applicable': 'No read requested', 'stopping': 'Skipped during shutdown', 'different_vehicle': 'No read requested', 'unidentified_vehicle': 'No read requested'} %}
+              {% if rows is none %}
+              Waiting for the notification history sensor.
+              {% elif not rows %}
+              **No notifications received yet.**
+
+              The last 50 alerts will appear here, newest first. They stay saved when Home Assistant restarts.
+              {% else %}
+              Latest {{ rows | count }} of up to 50 · Newest first
+              {% for row in rows %}
+
+              ---
+
+              **{{ labels.get(row.alert_type or row.kind, 'Other notification') }}** · {{ as_timestamp(row.received_at) | timestamp_custom('%b %d, %Y · %H:%M:%S %Z') }}
+
+              {{ vehicles.get(row.vehicle_match, 'Vehicle unidentified') }} · {{ results.get(row.refresh_result, 'Unknown result') }}
+              {% endfor %}
+              {% endif %}
