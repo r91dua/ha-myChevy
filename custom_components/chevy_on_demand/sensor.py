@@ -103,9 +103,11 @@ EV_NUMERIC_SENSORS = {
 }
 
 
-def _push_reading(snapshot, key: str) -> float | None:
+def _event_reading(snapshot, key: str) -> float | None:
     """Prefer fresher EV readings for sensors also supplied by vehicle health."""
-    if not snapshot.ev_from_push or not snapshot.metrics:
+    if not snapshot.ev_source or not snapshot.metrics:
+        return None
+    if (key in snapshot.polled_health and snapshot.polled_health[key] >= snapshot.fetched_at.get("charging", "")):
         return None
     if snapshot.fetched_at.get("health", "") > snapshot.fetched_at.get("charging", ""):
         return None
@@ -289,7 +291,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             return "Partial" if snapshot.errors or snapshot.cached_sources else "Updated"
         if key == "ev_details":
             return len(snapshot.metrics.extra) if snapshot.metrics else None
-        if (pushed := _push_reading(snapshot, key)) is not None:
+        if (pushed := _event_reading(snapshot, key)) is not None:
             return pushed
         if key in snapshot.health.readings:
             return snapshot.health.readings[key]
@@ -339,8 +341,11 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 "fetched_at": snapshot.fetched_at,
                 "cached_sources": sorted(snapshot.cached_sources),
             }
-        if _push_reading(snapshot, key) is not None:
+        if _event_reading(snapshot, key) is not None:
             return snapshot.freshness("charging")
+        if key in snapshot.polled_health:
+            return {"source": "status_poll", "fetched_at": snapshot.polled_health[key],
+                    "cached": "health" in snapshot.cached_sources}
         if key in snapshot.health.readings:
             return snapshot.freshness("health")
         if snapshot.metrics and (key in EV_SENSOR_KEYS or key == "odometer"):

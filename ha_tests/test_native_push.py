@@ -29,7 +29,7 @@ from custom_components.chevy_on_demand.payload import (
 from custom_components.chevy_on_demand.storage import account_key, history_store, snapshot_store
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
 from custom_components.chevy_on_demand.vehicle import (
-    Command, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
+    Command, CommandPoll, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
 )
 
 pytestmark = [pytest.mark.usefixtures("enable_custom_integrations"), pytest.mark.asyncio]
@@ -851,7 +851,7 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
     async def pending(*args, can_check):
         assert can_check()
         checked.set()
-        return CommandStatus.IN_PROGRESS
+        return CommandPoll(CommandStatus.IN_PROGRESS)
 
     with (
         network(expected_commands=1) as net,
@@ -921,5 +921,180 @@ async def test_reconnect_during_token_renewal_skips_the_status_get():
         patch.object(client, "_vehicle_token", AsyncMock(return_value="fixture")),
         patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock()) as request,
     ):
-        assert await client.command_status(VIN, receipt, can_check=lambda: False) == CommandStatus.IN_PROGRESS
+        assert await client.command_status(VIN, receipt, can_check=lambda: False) == CommandPoll(CommandStatus.IN_PROGRESS)
         request.assert_not_awaited()
+
+
+async def run_status_poll(hass, net, entry, final):
+    """Exercise the real disconnected monitor, status client and entity updates."""
+    coordinator = entry.runtime_data
+    coordinator.client.auth.authorized_vins = [VIN]
+    coordinator.client._ev_sessions[VIN] = ("fixture", "test-car", 0)
+    coordinator.data.capability.controls[Command.LOCK] = "eligible"
+    url = "https://na-mobile-api.gm.com/veh/cmd/v3/status/example"
+    pending = {"requestId": "fixture-request", "status": "PENDING", "url": url}
+    net.commands.return_value = CommandReceipt.from_response(pending)
+    with (
+        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(side_effect=[pending, final])) as get,
+    ):
+        await coordinator.async_send(Command.LOCK)
+        await asyncio.wait_for(coordinator._command_monitor, 2)
+        await hass.async_block_till_done()
+        assert [call.args[1:3] for call in get.await_args_list] == [("GET", url), ("GET", url)]
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_status_body_updates_existing_sensors_without_firebase(hass, capture):
+    hass.config.units = METRIC_SYSTEM
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False, save_notification_payloads=capture, pressure_unit="kPa")
+        events = async_capture_events(hass, push.EVENT)
+        entry.runtime_data.data.health.readings["tire_right_front"] = 231
+        record = {"vehicleId": "test-car", "soc": 75.5, "cstate": "ACTIVE", "cplug": "connected",
+                  "ravg": 278.12345, "ts": dt_util.utcnow().isoformat(), "odo": 9002.8, "ign": "off",
+                  "extraMetrics": {"bprecond": "ACTIVE", "futureKey": "only-in-capture"}}
+        body = {"results": [record], "vin": VIN, "access_token": "private-token",
+                "diagnosticResponse": [{"name": "TIRE_PRESSURE", "diagnosticElement": [
+                    {"name": "LEFT FRONT TIRE PRESSURE", "value": "241", "unit": "kPa"}]}],
+                "telemetry": {"data": {"position": {"lat": 11.25, "lng": -31.47}, "velocity": {"spdInKph": 8}}}}
+        final = {"commandResponse": {"status": "COMPLETED", "requestId": "fixture-request", "body": body}}
+        await run_status_poll(hass, net, entry, final)
+
+        def state(suffix, platform="sensor"):
+            return hass.states.get(er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{VIN}_{suffix}"))
+
+        assert state("command_result").state == "Lock doors: completed (GM reported)"
+        assert state("charge_state").state == "charging"
+        assert state("plug_status").state == "connected"
+        assert state("ignition").state == "off"
+        assert state("ev_details").attributes["gpsspd"] == 8
+        for key, value in (("battery", 75.5), ("odometer", 9002.8), ("tire_left_front", 241)):
+            assert float(state(key).state) == value
+            assert state(key).attributes["source"] == "status_poll"
+        assert float(state("tire_right_front").state) == 231
+        assert "source" not in state("tire_right_front").attributes
+        assert state("last_reported_location", "device_tracker").attributes["latitude"] == 11.25
+        assert not events and entry.runtime_data.push.attributes["messages"] == 0
+        rows = state("notification_history").attributes["notifications"]
+        if capture:
+            assert len(rows) == 1 and rows[0]["source"] == "status_poll"
+            assert rows[0]["command"] == "Lock doors" and rows[0]["telemetry_result"] == "applied"
+            assert rows[0]["payload"]["commandResponse"]["body"]["results"] == [record]
+            assert "private-token" not in str(rows) and "fixture-request" not in str(rows)
+        else:
+            assert rows == []
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert state("notification_history").attributes["notifications"] == rows
+        assert float(state("battery").state) == 75.5 and state("battery").attributes["cached"]
+        assert state("battery").attributes["source"] == "status_poll"
+        assert float(state("tire_left_front").state) == 241
+        cache = await snapshot_store(hass, entry.entry_id).async_load()
+        for private in ("private-token", "test-car", "only-in-capture", "fixture-request"):
+            assert private not in str(cache)
+        saved = await history_store(hass, entry).async_load()
+        if capture:
+            assert "only-in-capture" in str(saved)
+            await set_capture(hass, entry, False)
+            assert "payload" not in state("notification_history").attributes["notifications"][0]
+            assert float(state("battery").state) == 75.5
+        else:
+            assert not saved or not saved["records"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_status_diagnostics_without_capture(hass, legacy):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False)
+        groups, elements, unit = (("diagnosticResponse", "diagnosticElement", "unit") if legacy
+                                  else ("diagnostics", "diagnosticElements", "uom"))
+        diagnostics = [{"name": "HIGH_VOLTAGE_BATTERY", elements: [
+            {"name": "EV BATTERY LEVEL", "value": "62.5", unit: "%"},
+            {"name": "EV_RANGE", "value": 214, unit: "km"},
+            {"name": "EV PLUG STATE", "value": "unplugged"},
+            {"name": "EV CHARGE STATE", "value": "UNCONNECTED"},
+            {"name": "AMBIENT AIR TEMPERATURE", "value": -8, unit: "Cel"},
+            {"name": "TIRE_LEFT", "value": 111, unit: "kPa"},
+            {"name": "FUEL_LEVEL", "value": 150, unit: "%"},
+        ]}]
+        final = {"requestId": "fixture-request", "status": "COMPLETED", groups: diagnostics}
+        await run_status_poll(hass, net, entry, final)
+        snapshot = entry.runtime_data.data
+        assert snapshot.metrics.battery == 62.5 and snapshot.metrics.range_km == 214
+        assert snapshot.metrics.plug_status == "disconnected" and snapshot.metrics.charge_state == "not_connected"
+        assert snapshot.health.readings == {"ambient_temperature": -8}
+        assert not entry.runtime_data.push.history.records
+
+
+@pytest.mark.parametrize("case", ["failed", "canceled", "wrong_id", "wrong_car", "wrong_vin", "stale",
+                                  "duplicate", "malformed", "empty", "invalid_value", "future"])
+async def test_poll_does_not_replace_valid_readings_with_bad_or_missing_data(hass, case):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False)
+        now = dt_util.utcnow()
+        current = Metrics.from_record({"soc": 81, "ts": now.isoformat()})
+        entry.runtime_data.data.metrics = current
+        record = {"soc": 11, "vehicleId": "test-car", "ts": (now + timedelta(seconds=5)).isoformat()}
+        final = {"status": "SUCCESS", "requestId": "fixture-request", "results": [record]}
+        if case in ("failed", "canceled"):
+            final["status"] = case
+        elif case == "wrong_id":
+            final["requestId"] = "another"
+        elif case == "wrong_car":
+            record["vehicleId"] = "another"
+        elif case == "wrong_vin":
+            final["vin"] = "1GC00000000009999"
+        elif case in ("stale", "duplicate", "future"):
+            record["ts"] = (now + timedelta(seconds={"stale": -5, "duplicate": 0, "future": 3600}[case])).isoformat()
+        elif case == "malformed":
+            final["results"] = [None]
+        elif case == "invalid_value":
+            record["soc"] = 101
+        else:
+            del final["results"]
+        await run_status_poll(hass, net, entry, final)
+        assert entry.runtime_data.data.metrics == current
+        assert not entry.runtime_data.push.history.records
+
+
+@pytest.mark.parametrize("status", ["COMPLETED", "FAILED"])
+async def test_terminal_poll_without_measurements_is_diagnostic_only(hass, status):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False, save_notification_payloads=True)
+        entry.runtime_data.data.capability.controls[Command.LOCK] = "eligible"
+        before = entry.runtime_data.data.as_cache()
+        await run_status_poll(hass, net, entry, {"status": status, "requestId": "fixture-request"})
+        assert entry.runtime_data.data.as_cache() == before
+        row, = entry.runtime_data.push.history.records
+        assert row.source == "status_poll" and row.telemetry_result is None
+        assert row.payload == {"status": status, "requestId": REDACTED}
+        assert status.lower() in entry.runtime_data.command_result.lower()
+
+
+async def test_poll_nested_measurement_inherits_parent_time(hass):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False, save_notification_payloads=True)
+        now = dt_util.utcnow()
+        entry.runtime_data.data.metrics = Metrics.from_record({"soc": 77, "ts": now.isoformat()})
+        body = {"ts": (now - timedelta(minutes=2)).isoformat(), "results": [{"soc": 12}]}
+        await run_status_poll(hass, net, entry, {"commandResponse": {
+            "status": "COMPLETED", "requestId": "fixture-request", "body": body}})
+        row, = entry.runtime_data.push.history.records
+        assert row.telemetry_result == "stale"
+        assert row.payload["commandResponse"]["body"]["results"] == [{"soc": 12}]
+        assert entry.runtime_data.data.metrics.battery == 77
+
+
+async def test_poll_preserves_previous_gps_if_the_returned_fix_is_older(hass):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, push_enabled=False)
+        now = dt_util.utcnow()
+        entry.runtime_data.data.metrics = Metrics.from_record({
+            "soc": 81, "ts": now.isoformat(), "lat": 11, "lng": 12, "gpsutc": now.timestamp(),
+        })
+        await run_status_poll(hass, net, entry, {"requestId": "fixture-request", "status": "COMPLETED",
+            "results": [{"soc": 82, "ts": (now + timedelta(seconds=1)).isoformat(), "lat": 19, "lng": 23,
+                         "gpsutc": now.timestamp() - 120}]})
+        assert entry.runtime_data.data.metrics.battery == 82
+        assert entry.runtime_data.data.metrics.location == (11, 12)

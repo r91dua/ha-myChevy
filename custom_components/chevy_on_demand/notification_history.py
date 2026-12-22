@@ -11,6 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from .notifications import EV_TYPES
 from .payload import captured_payload
 from .storage import history_store
+from .vehicle import Command
 
 _LOGGER = logging.getLogger(__name__)
 LIMIT = 50
@@ -28,6 +29,8 @@ class Notification:
     fingerprint: str | None = field(default=None, repr=False)
     payload: dict | None = field(default=None, repr=False)
     telemetry_result: str | None = None
+    source: str = "firebase"
+    command: str | None = None
 
     def stored(self):
         """Exclude the optional field entirely when capture is disabled."""
@@ -36,12 +39,15 @@ class Notification:
             del row["payload"]
         if self.telemetry_result is None:
             del row["telemetry_result"]
+        if self.command is None:
+            del row["command"]
         return row
 
     def public(self):
         """Opt in to each public attribute so future private fields stay private."""
         row = {
             "received_at": self.received_at,
+            "source": self.source,
             "kind": self.kind,
             "alert_type": self.alert_type,
             "vehicle_match": self.vehicle_match,
@@ -52,6 +58,8 @@ class Notification:
             row["payload"] = self.payload
         if self.telemetry_result is not None:
             row["telemetry_result"] = self.telemetry_result
+        if self.command is not None:
+            row["command"] = self.command
         return row
 
     @classmethod
@@ -67,6 +75,8 @@ class Notification:
                 item.payload = captured_payload(saved)
             stamp = datetime.fromisoformat(item.received_at)
             if (stamp.tzinfo is None or stamp.isoformat() != item.received_at
+                    or item.source not in {"firebase", "status_poll"}
+                    or (item.command is not None and item.command not in Command)
                     or item.kind not in {"charging_hint", "command_response", "other"}
                     or (item.alert_type is not None and item.alert_type not in EV_TYPES)
                     or item.vehicle_match not in {"matched", "unidentified", "other"}

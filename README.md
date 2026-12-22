@@ -64,6 +64,14 @@ Look for `telemetry_result` on a new **Notification history** entry. `applied` m
 
 To test, leave push enabled, disable payload capture if desired and press **Refresh EV telemetry** once. Compare the new history entry and battery reading. GM may send data only in response to a request. This feature does not guarantee a continuous feed or provide door lock and window states.
 
+### Update sensors from command status checks
+
+Starting in 0.5.9, HA also checks the final HTTP status response for readings when a command needs the disconnected fallback. A successful or partially successful reply can carry EV metrics in `results`, location in `telemetry.data.position` or health readings in `diagnostics` or `commandResponse.body.diagnosticResponse`. The integration applies supported readings directly to existing sensors and the GPS tracker. It makes no extra vehicle request. **Save notification payloads can stay off.**
+
+The request ID must match the pending command. A conflicting VIN or known EV vehicle ID disqualifies the response. HA checks measurement times when present. Undated results can update readings, but their age is unknown. A status-only response updates **Last remote command** and leaves readings alone. The status response formats have been tested with simulated data. Which fields GM includes for each vehicle and command remains unverified.
+
+To inspect a final status response, enable **Save notification payloads**. Look for `source: status_poll` in **Notification history** and check the command name and `telemetry_result` when available. Push entries show `source: firebase`. Intermediate polls are skipped. When capture is off, status checks add no history entries. A status check never fires `chevy_push_received`.
+
 ### Check push and notification history
 
 With push enabled, the integration registers its own receiver in the background after setup. No phone relay is needed. Open the vehicle's **Diagnostic** section.
@@ -77,7 +85,7 @@ With push enabled, the integration registers its own receiver in the background 
 
 **Privacy change in 0.5.7.** If you already enabled payload capture, new messages now include the full contents of `results` for every notification type. Anyone who can view the sensor can see these values, including precise coordinates, vehicle IDs and any sensitive text GM includes. Turn capture off before updating if you do not want this data saved.
 
-**Save notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, enable push and payload capture, and submit. You can also choose this option during initial setup.
+**Save notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, enable payload capture, and submit. You can also choose this option during initial setup. Capturing a status response does not require a connected push receiver.
 
 Open the vehicle's **Diagnostic → Notification history → Details** and expand `notifications`. The newest alert is first. Confirm `payload_capture_enabled` is true. Only new, successfully decoded notifications get a `payload` field. For example, a command response might contain the following illustrative data.
 

@@ -19,14 +19,15 @@ class Snapshot:
     completed_reads: int = 0
     fetched_at: dict[str, str] = field(default_factory=dict)
     cached_sources: set[str] = field(default_factory=set)
-    ev_from_push: bool = False
+    ev_source: str | None = None
+    polled_health: dict[str, str] = field(default_factory=dict)
 
     def freshness(self, source: str) -> dict[str, Scalar]:
         if source not in self.fetched_at:
             return {}
         attributes = {"fetched_at": self.fetched_at[source], "cached": source in self.cached_sources}
-        if source == "charging" and self.ev_from_push:
-            attributes["source"] = "push"
+        if source == "charging" and self.ev_source:
+            attributes["source"] = self.ev_source
         return attributes
 
     def as_cache(self) -> dict[str, Any]:
@@ -36,10 +37,12 @@ class Snapshot:
             if self.metrics.location is not None:
                 record["lat"], record["lng"] = self.metrics.location
             data["charging"] = record
-            if self.ev_from_push:
-                data["ev_from_push"] = True
+            if self.ev_source:
+                data["ev_source"] = self.ev_source
         if "health" in self.fetched_at:
             data["health"] = asdict(self.health)
+            if self.polled_health:
+                data["polled_health"] = self.polled_health
         if "controls" in self.fetched_at:
             data["controls"] = asdict(self.capability)
         return data
@@ -62,7 +65,9 @@ class Snapshot:
                     continue
                 if source == "charging":
                     snapshot.metrics = Metrics.from_record(record)
-                    snapshot.ev_from_push = data.get("ev_from_push") is True
+                    origin = data.get("ev_source", "push" if data.get("ev_from_push") is True else None)
+                    if origin in ("push", "status_poll"):
+                        snapshot.ev_source = origin
                 elif source == "health":
                     if not all(isinstance(record.get(key), dict) for key in ("readings", "groups", "fields")):
                         continue
@@ -71,6 +76,12 @@ class Snapshot:
                         _cached_diagnostics(record["groups"]),
                         _cached_diagnostics(record["fields"]),
                     )
+                    if isinstance(polled := data.get("polled_health"), dict):
+                        snapshot.polled_health = {
+                            key: time for key, time in polled.items()
+                            if key in snapshot.health.readings and isinstance(time, str)
+                            and (parsed := dt_util.parse_datetime(time)) and parsed.tzinfo
+                        }
                 else:
                     controls, advertised = record.get("controls"), record.get("advertised")
                     if not isinstance(controls, dict) or not isinstance(advertised, dict):

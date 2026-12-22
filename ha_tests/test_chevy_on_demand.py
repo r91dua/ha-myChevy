@@ -29,7 +29,7 @@ from custom_components.chevy_on_demand.http import GM_HOST, AuthError, CloudErro
 from custom_components.chevy_on_demand.storage import account_key
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
 from custom_components.chevy_on_demand.vehicle import (
-    ROUTE_NOT_IMPLEMENTED, Command, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
+    ROUTE_NOT_IMPLEMENTED, Command, CommandPoll, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
 )
 
 pytestmark = [pytest.mark.usefixtures("enable_custom_integrations"), pytest.mark.asyncio]
@@ -954,11 +954,11 @@ async def test_command_tracking_rejects_untrusted_url_and_mismatched_request() -
     })) as request:
         untrusted = CommandReceipt.from_response({**pending, "url": "https://example.invalid/status"})
         assert untrusted.status_url is None
-        assert await client.command_status(TEST_VIN, untrusted) == CommandStatus.SUBMITTED
+        assert await client.command_status(TEST_VIN, untrusted) == CommandPoll(CommandStatus.SUBMITTED)
         request.assert_not_awaited()
 
         receipt = CommandReceipt.from_response({**pending, "url": "/veh/cmd/v3/status/fixture-request"})
-        assert await client.command_status(TEST_VIN, receipt) == CommandStatus.SUBMITTED
+        assert await client.command_status(TEST_VIN, receipt) == CommandPoll(CommandStatus.SUBMITTED)
         request.assert_awaited_once()
 
 

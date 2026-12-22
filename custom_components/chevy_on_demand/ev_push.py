@@ -66,17 +66,23 @@ def _measurements(record: dict, now: datetime) -> dict | None:
     soc = number(record.get("soc"))
     if stamp is None or not 946684800 <= stamp <= now.timestamp() + 300 or soc is None or not 0 <= soc <= 100:
         return None
+    fields = validated_fields(record)
+    return fields if "soc" in fields and reported_time(fields) is not None else None
+
+
+def validated_fields(record: dict) -> dict:
+    """Keep only recognized measurements, including partial status results."""
     fields: dict[str, Any] = ev_extras(record)
     for key, states in (("cstate", CHARGE_STATES), ("cplug", PLUG_STATES), ("ign", IGNITION_STATES)):
         raw = fields.get(key)
         if not isinstance(raw, str) or raw.strip().lower() not in states:
             fields.pop(key, None)
-    if "soc" not in fields or reported_time(fields) is None:
-        return None
-    for key in ("ravg", "tcl", "odo", "kwh", "lifekwh", "tripodo", "meterkwh", "tripcons", "lifecons", "disMinSoc"):
+    for key in ("soc", "ravg", "tcl", "odo", "kwh", "lifekwh", "tripodo", "meterkwh", "tripcons", "lifecons", "disMinSoc"):
         value = number(fields.get(key))
-        if value is None or value < 0 or (key in {"tcl", "disMinSoc"} and value > 100) or (key == "tcl" and not value):
+        if value is None or value < 0 or (key in {"soc", "tcl", "disMinSoc"} and value > 100) or (key == "tcl" and not value):
             fields.pop(key, None)
+    if "temp" in fields and number(fields["temp"]) is None:
+        del fields["temp"]
     if location := coordinates(record):
         fields["lat"], fields["lng"] = location
     return fields
@@ -85,7 +91,8 @@ def _measurements(record: dict, now: datetime) -> dict | None:
 def merge_ev_record(current: Metrics | None, fields: dict) -> Metrics:
     """Preserve missing measurements and never roll a newer GPS fix back."""
     previous = current.extra if current else {}
-    merged = {key: value for key, value in previous.items() if key not in {"utc", "ts"}}
+    replaced = {"utc", "ts"} if reported_time(fields) is not None else set()
+    merged = {key: value for key, value in previous.items() if key not in replaced}
     merged.update(fields)
     old_fix, new_fix = number(previous.get("gpsutc")), number(fields.get("gpsutc"))
     older_fix = old_fix is not None and new_fix is not None and new_fix < old_fix

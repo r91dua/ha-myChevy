@@ -22,13 +22,15 @@ from homeassistant.util import dt as dt_util
 from .ev_push import EVResponse, merge_ev_record, reported_time
 from .gm_auth import GMAuth
 from .http import AuthError, CloudError
+from .notification_history import Notification
 from .push import CONF_PUSH, VERIFY_PUSH, PushManager, belongs_to
 from .push_api import Notifications
 from .snapshot import Snapshot
+from .status_poll import merge_status, status_sections
 from .storage import DOMAIN, history_store, push_store, snapshot_store, token_store, valid_session
 from .vehicle import (
     CABIN_START_COMMAND, CABIN_TEMPERATURE_C, CABIN_TEMPERATURES_C, DIRECT_COMMANDS, ROUTE_NOT_IMPLEMENTED,
-    Command, CommandReceipt, CommandStatus, Metrics, VehicleClient,
+    Command, CommandPoll, CommandReceipt, CommandStatus, Metrics, VehicleClient,
 )
 
 CONFIG_ENTRY_MINOR_VERSION = 4
@@ -151,13 +153,13 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 if result.status == "Failed":
                     raise HomeAssistantError("GM reported the EV refresh failed.")
                 async with self._snapshot_lock:
-                    if not self._keep_push(metrics):
+                    if not self._keep_newer_ev(metrics):
                         await self._publish_ev(metrics, dt_util.utcnow().isoformat(), pushed=False)
                 result.status = "Completed"
 
-    def _keep_push(self, incoming: Metrics | None) -> bool:
-        """A delayed HTTP response must not undo a newer pushed measurement."""
-        if not self.data or not self.data.ev_from_push or not self.data.metrics:
+    def _keep_newer_ev(self, incoming: Metrics | None) -> bool:
+        """A delayed HTTP read must not undo a newer push or status measurement."""
+        if not self.data or not self.data.ev_source or not self.data.metrics:
             return False
         current = reported_time(self.data.metrics.extra)
         stamp = reported_time(incoming.extra) if incoming else None
@@ -179,14 +181,20 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
     async def _publish_ev(self, metrics: Metrics, received_at: str, *, pushed: bool) -> None:
         snapshot = self.data or Snapshot()
         snapshot.metrics = metrics
-        snapshot.ev_from_push = pushed
+        snapshot.ev_source = "push" if pushed else None
         snapshot.fetched_at["charging"] = received_at
         snapshot.cached_sources.discard("charging")
         snapshot.errors.pop("charging", None)
         snapshot.completed_reads = max(snapshot.completed_reads, 1)
         await self._snapshot_store.async_save(snapshot.as_cache())
-        if pushed and self.data is not None and self.last_update_success:
-            # Do not postpone the user's scheduled health and controls reads.
+        if pushed:
+            self._publish_measurements(snapshot)
+        else:
+            self.async_set_updated_data(snapshot)
+
+    def _publish_measurements(self, snapshot: Snapshot) -> None:
+        """Keep the user's scheduled health and controls reads on their original interval."""
+        if self.data is not None and self.last_update_success:
             self.async_update_listeners()
         else:
             self.async_set_updated_data(snapshot)
@@ -214,8 +222,9 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         snapshot = Snapshot()
         if previous := self.data:
             snapshot.metrics = previous.metrics
-            snapshot.ev_from_push = previous.ev_from_push
+            snapshot.ev_source = previous.ev_source
             snapshot.health = previous.health
+            snapshot.polled_health = dict(previous.polled_health)
             snapshot.capability = previous.capability
             snapshot.fetched_at = dict(previous.fetched_at)
             snapshot.cached_sources = set(previous.fetched_at)
@@ -240,9 +249,10 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             await self.client.auth.access_token()
             if self.is_electric is not False and (metrics := await read("charging", self.client.metrics)) is not None:
                 snapshot.metrics = metrics
-                snapshot.ev_from_push = False
+                snapshot.ev_source = None
             if health := await read("health", self.client.health):
                 snapshot.health = health
+                snapshot.polled_health.clear()
             if capability := await read("controls", self.client.capabilities):
                 snapshot.capability = capability
         except AuthError:
@@ -254,10 +264,10 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             raise UpdateFailed("Could not save the Chevrolet session.") from None
         async with self._snapshot_lock:
             # Health and controls can finish well after a push arrived.
-            if self._keep_push(snapshot.metrics):
+            if self._keep_newer_ev(snapshot.metrics):
                 latest = self.data
                 snapshot.metrics = latest.metrics
-                snapshot.ev_from_push = True
+                snapshot.ev_source = latest.ev_source
                 snapshot.fetched_at["charging"] = latest.fetched_at["charging"]
                 if "charging" in latest.cached_sources:
                     snapshot.cached_sources.add("charging")
@@ -320,11 +330,11 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                         if monotonic() < self._retry_at:
                             self._set_command_result(command, "status check stopped during GM cooldown")
                             return
-                        status = await self.client.command_status(
+                        poll = await self.client.command_status(
                             self.vin, receipt, can_check=self.push.disconnected.is_set
                         )
-                    if status != CommandStatus.IN_PROGRESS:
-                        break
+                        if poll.status != CommandStatus.IN_PROGRESS:
+                            break
         except TimeoutError:
             self._pending_command = None
             self._set_command_result(command, "timed out, completion unconfirmed")
@@ -337,9 +347,38 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         except OSError:
             self._set_command_result(command, "status unavailable (GM session unavailable)")
         else:
+            status = await self._handle_status_poll(command, poll)
             if status != CommandStatus.SUBMITTED:
                 self._pending_command = None
             self._set_command_result(command, status)
+
+    async def _handle_status_poll(self, command: Command, poll: CommandPoll) -> CommandStatus:
+        """Process a final reply even when no diagnostic payload will be retained."""
+        if not poll.payload or poll.status == CommandStatus.SUBMITTED:
+            return poll.status
+        parts = status_sections(poll.payload, self.vin, self.client.known_ev_id(self.vin))
+        if not parts:
+            return CommandStatus.SUBMITTED
+        now = dt_util.utcnow()
+        outcome = None
+        if poll.status in {CommandStatus.COMPLETED, CommandStatus.PARTIAL_SUCCESS}:
+            try:
+                async with self._snapshot_lock:
+                    snapshot = self.data or Snapshot()
+                    outcome = merge_status(snapshot, parts, now, electric=self.is_electric is not False)
+                    if outcome == "applied":
+                        await self._snapshot_store.async_save(snapshot.as_cache())
+                        self._publish_measurements(snapshot)
+            except (HomeAssistantError, CloudError, OSError, ValueError, TypeError, OverflowError):
+                _LOGGER.warning("Could not apply vehicle readings from command status")
+                outcome = "failed"
+        if self.push.history.save_payloads:
+            item = Notification(
+                now.isoformat(), "command_response", None, "matched", "not_applicable",
+                source="status_poll", command=command.value, telemetry_result=outcome,
+            )
+            self.push.history.add(item, poll.payload)
+        return poll.status
 
     def confirm_push(self, reply: EVResponse) -> None:
         """Only an exact, live reference can resolve a request. Never infer physical state."""

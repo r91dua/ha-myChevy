@@ -17,7 +17,9 @@ This integration can send real vehicle commands. Use an account and vehicle you 
 
 Outside `results`, the integration filters the decoded payload on arrival and reload. Request references (`ref`), message text, VINs and sender IDs in the surrounding message stay masked. The integration excludes the notification list from HA Recorder and keeps payloads out of its custom push events. Turning capture off clears payloads from the integration's history, including after an interrupted shutdown. It cannot erase previous backups or copies collected by other software.
 
-Disabling capture removes saved payloads from notification history. With push enabled, selected vehicle readings and GPS coordinates can still update the usual vehicle snapshot, entities and their Recorder history. The integration never replays notification history to update a vehicle. It compares request references in memory for command confirmations.
+Starting with 0.5.9, capture also includes matched final HTTP command status responses in the same 50-entry history. The same filtering and unredacted `results` rules apply. With capture off, status response bodies are processed in memory and no status history entries are added.
+
+Disabling capture removes saved payloads from notification history. Selected vehicle readings and GPS coordinates from push or status checks can still update the usual vehicle snapshot, entities and their Recorder history. The integration never replays notification history to update a vehicle. It compares request references in memory for command confirmations.
 
 The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
 

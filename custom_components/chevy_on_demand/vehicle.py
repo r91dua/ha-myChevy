@@ -44,6 +44,13 @@ class CommandStatus(StrEnum):
 
 
 @dataclass(frozen=True)
+class CommandPoll:
+    """Keep the matched HTTP body transient and out of logs."""
+    status: CommandStatus
+    payload: dict[str, Any] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
 class CommandReceipt:
     status: CommandStatus = CommandStatus.SUBMITTED
     request_id: str | None = None
@@ -603,20 +610,20 @@ class VehicleClient:
 
     async def command_status(
         self, vin: str, receipt: CommandReceipt, *, can_check: Callable[[], bool] | None = None,
-    ) -> CommandStatus:
+    ) -> CommandPoll:
         if not receipt.status_url or not receipt.request_id:
-            return CommandStatus.SUBMITTED
+            return CommandPoll(CommandStatus.SUBMITTED)
         token = await self._vehicle_token(vin)
         # Token renewal may have yielded long enough for push to reconnect.
         if can_check is not None and not can_check():
-            return CommandStatus.IN_PROGRESS
+            return CommandPoll(CommandStatus.IN_PROGRESS)
         response = await request_json(
             self.auth.session, "GET", receipt.status_url, GM_HOST,
             headers={**self._mobile_headers(token), "push-request": "allow"},
         )
         result = CommandReceipt.from_response(response)
-        if result.request_id != receipt.request_id:
-            return CommandStatus.SUBMITTED
+        if result.request_id != receipt.request_id or response.get("requestId", receipt.request_id) != receipt.request_id:
+            return CommandPoll(CommandStatus.SUBMITTED)
         if result.status not in {CommandStatus.FAILED, CommandStatus.CANCELED} and (response.get("error") or response.get("errors")):
-            return CommandStatus.SUBMITTED
-        return result.status
+            return CommandPoll(CommandStatus.SUBMITTED)
+        return CommandPoll(result.status, response)
