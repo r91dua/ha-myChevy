@@ -845,6 +845,34 @@ async def test_vehicle_control_receipt_uses_sent_reference_and_no_status_request
         assert receipt.status == CommandStatus.SUBMITTED
 
 
+async def test_replaced_command_cannot_confirm_successor_but_can_supply_new_readings(hass):
+    """The request reference controls confirmation. The measurement clock controls sensors."""
+    with network(expected_commands=2) as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        coordinator = entry.runtime_data
+        coordinator.data.capability.controls[Command.LOCK] = "eligible"
+        net.commands.side_effect = [
+            CommandReceipt(CommandStatus.IN_PROGRESS, "first", "https://example.invalid/status"),
+            CommandReceipt(request_id="second"),
+        ]
+        await coordinator.async_send(Command.LOCK)
+        first_monitor = coordinator.commands.monitor
+        await coordinator.async_send(Command.LOCK)
+        with pytest.raises(asyncio.CancelledError):
+            await first_monitor
+
+        reading = {"vehicleId": "test-car", "ts": dt_util.utcnow().isoformat(), "soc": 73}
+        listener.callback(ev_delivery(reading, ref="first"), "late-reply", None)
+        await asyncio.gather(*coordinator.push._updates)
+        assert coordinator.data.metrics.battery == 73
+        assert coordinator.command_result == "Lock doors: accepted, completion unconfirmed"
+        listener.callback(ev_delivery(ref="second", success=False), "current-reply", None)
+        assert coordinator.command_result == "Lock doors: failed (GM reported)"
+        assert coordinator.commands.pending is None
+        net.reads.assert_awaited_once_with(VIN)
+
+
 async def test_pending_command_only_checks_status_while_disconnected(hass):
     checked = asyncio.Event()
 
@@ -855,7 +883,7 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
 
     with (
         network(expected_commands=1) as net,
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0.01),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0.01),
         patch.object(VehicleClient, "command_status", AsyncMock(side_effect=pending)) as status,
     ):
         entry = await login(hass)
@@ -867,10 +895,10 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
         await coordinator.async_send(Command.LOCK)
         await asyncio.sleep(0.04)
         status.assert_not_awaited()
-        deadline = coordinator._pending_command[2]
+        deadline = coordinator.commands.pending.deadline
 
         # Disconnected at the time of the tick, connected before the lock opens.
-        async with coordinator._request:
+        async with coordinator.request_lock:
             coordinator.push._state("reconnecting")
             await asyncio.sleep(0.04)
             coordinator.push._state("registered", True)
@@ -882,7 +910,7 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
         coordinator.push._state("registered", True)
         await asyncio.sleep(0.04)
         status.assert_awaited_once_with(VIN, net.commands.return_value, can_check=coordinator.push.disconnected.is_set)
-        assert coordinator._pending_command[2] == deadline
+        assert coordinator.commands.pending.deadline == deadline
         listener.callback(ev_delivery(ref="wrong-request"), "wrong", None)
         assert "in progress" in coordinator.command_result
         listener.callback(ev_delivery(ref="expected"), "confirmed", None)
@@ -890,15 +918,15 @@ async def test_pending_command_only_checks_status_while_disconnected(hass):
         coordinator.push._state("reconnecting")
         await asyncio.sleep(0.03)
         status.assert_awaited_once()
-        assert coordinator._command_monitor is None
+        assert coordinator.commands.monitor is None
         net.reads.assert_awaited_once_with(VIN)
 
 
 async def test_connected_timeout_never_polls_and_ignores_late_confirmation(hass):
     with (
         network(expected_commands=1) as net,
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0.01),
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_TIMEOUT", 0.06),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0.01),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_TIMEOUT", 0.06),
         patch.object(VehicleClient, "command_status", AsyncMock()) as status,
     ):
         entry = await login(hass)
@@ -907,7 +935,7 @@ async def test_connected_timeout_never_polls_and_ignores_late_confirmation(hass)
         coordinator.data.capability.controls[Command.LOCK] = "eligible"
         net.commands.return_value = CommandReceipt(CommandStatus.IN_PROGRESS, "expected", "https://example.invalid")
         await coordinator.async_send(Command.LOCK)
-        await asyncio.wait_for(coordinator._command_monitor, 1)
+        await asyncio.wait_for(coordinator.commands.monitor, 1)
         listener.callback(ev_delivery(ref="expected"), "late", None)
         assert "completion unconfirmed" in coordinator.command_result
         status.assert_not_awaited()
@@ -935,11 +963,11 @@ async def run_status_poll(hass, net, entry, final):
     pending = {"requestId": "fixture-request", "status": "PENDING", "url": url}
     net.commands.return_value = CommandReceipt.from_response(pending)
     with (
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0),
         patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(side_effect=[pending, final])) as get,
     ):
         await coordinator.async_send(Command.LOCK)
-        await asyncio.wait_for(coordinator._command_monitor, 2)
+        await asyncio.wait_for(coordinator.commands.monitor, 2)
         await hass.async_block_till_done()
         assert [call.args[1:3] for call in get.await_args_list] == [("GET", url), ("GET", url)]
         net.reads.assert_awaited_once_with(VIN)

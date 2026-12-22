@@ -393,7 +393,7 @@ async def test_polling_interval_changes_and_respects_gm_cooldown(hass: HomeAssis
 
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
-        patch("custom_components.chevy_on_demand.monotonic", return_value=10000) as clock,
+        patch("custom_components.chevy_on_demand.coordinator.monotonic", return_value=10000) as clock,
         patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture-token")) as token,
         patch.object(VehicleClient, "health", AsyncMock(side_effect=[
             CloudError(429, retry_after=14400), VehicleHealth(),
@@ -871,8 +871,8 @@ async def test_disconnected_push_uses_bounded_command_fallback(hass: HomeAssista
 
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_INTERVAL", 0),
-        patch("custom_components.chevy_on_demand.COMMAND_STATUS_TIMEOUT", 0.25),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_INTERVAL", 0),
+        patch("custom_components.chevy_on_demand.commands.COMMAND_STATUS_TIMEOUT", 0.25),
         patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture-token")),
         patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(side_effect=gm_response)) as request,
     ):
@@ -892,7 +892,7 @@ async def test_disconnected_push_uses_bounded_command_fallback(hass: HomeAssista
         await asyncio.wait_for(requested_status.wait(), timeout=1)
         assert hass.states.get(sensor).state == "Lock doors: in progress"
         release_status.set()
-        await asyncio.wait_for(coordinator._command_monitor, timeout=1)
+        await asyncio.wait_for(coordinator.commands.monitor, timeout=1)
         assert hass.states.get(sensor).state == f"Lock doors: {expected}"
         assert coordinator.update_interval is None
         if isinstance(final_status, CloudError):

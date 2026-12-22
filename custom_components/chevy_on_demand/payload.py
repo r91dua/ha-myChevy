@@ -5,8 +5,9 @@ import re
 
 import orjson
 
+from .ev_metrics import CHARGE_STATES, PLUG_STATES
 from .notifications import EV_TYPES
-from .vehicle import CHARGE_STATES, COMMAND_LABELS, COMMAND_NAMES, PLUG_STATES
+from .vehicle import COMMAND_LABELS, COMMAND_NAMES
 
 CONF_SAVE_PAYLOADS = "save_notification_payloads"
 REDACTED = "[redacted]"

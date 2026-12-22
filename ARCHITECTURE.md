@@ -1,0 +1,40 @@
+# How Chevrolet On Demand works
+
+Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand). Each configured vehicle has an `OnDemandCoordinator`, a `VehicleClient`, a `PushManager` and a `CommandManager`. The entities read the same `Snapshot`. See [Decisions](DECISIONS.md) for the reasons behind the behavior and [AGENTS.md](AGENTS.md) for the change checklist.
+
+## Setup and data ownership
+
+| Responsibility | Where to look |
+| --- | --- |
+| Browser sign-in, vehicle selection, options and reauthentication | `config_flow.py` and `gm_auth/` |
+| Config entry migration, restoring state, starting and stopping services, removal | `__init__.py` |
+| GM requests, advertised commands, allowed routes, receipts and status links | `http.py` and `vehicle.py` |
+| Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
+| Command submission, early replies, pending request and disconnected checks | `commands.py` |
+| Google enrollment, GM registration, decoding and listener lifecycle | `google_receiver.py`, `push_api.py`, `push_client.py` and `push.py` |
+| Notification classification, diagnostic filtering and bounded history | `notifications.py`, `payload.py` and `notification_history.py` |
+| EV fields, health diagnostics and cache serialization | `ev_metrics.py`, `telemetry.py` and `snapshot.py` |
+| Display and actions | HA platform modules such as `sensor.py`, `device_tracker.py` and `button.py`, with `units.py` and `controls.py` |
+
+`storage.py` separates the private session, push registration, vehicle snapshot and notification history. Setup restores readings and history before loading the platforms. A new entry requests an initial read. A restart restores the cache without replaying commands. Unload stops command tracking and the receiver and flushes history. Removal also attempts to unregister this HA receiver and clears local stores.
+
+## Follow a reading
+
+1. **Stored data.** Manual and scheduled reads call the coordinator. Each source has its own freshness and errors. A partial read can retain cached fields. A matching charging hint may request a stored read when enabled, at most once per minute.
+2. **Explicit EV refresh.** The coordinator generates a reference before calling `VehicleClient.metrics(refresh=True)`. Either the HTTP reply or a matching push can arrive first. This query has no command status monitor.
+3. **Firebase delivery.** `PushManager._receive` deduplicates delivery IDs, classifies the message and emits a metadata event. `ev_push.ev_response` validates a matching silent response from the original delivery. The reference can confirm a request. Valid readings go to `async_apply_ev_push` independently of confirmation.
+4. **Command status.** `CommandManager` can check a pending command when push is offline. `VehicleClient.command_status` checks the returned request ID. `status_poll.status_sections` checks vehicle identity along known response paths. Successful or partially successful replies can supply readings to `merge_status`. A status alone leaves measurements unchanged.
+
+Push and status updates share EV validation and merging in `ev_metrics.py`. The coordinator persists accepted changes and notifies entities. A telemetry update should leave the next scheduled health and controls read on its original schedule.
+
+## Concurrency and time
+
+- `request_lock` serializes outbound vehicle reads, commands and status checks. Push can arrive while a request is waiting on GM.
+- `_snapshot_lock` protects the final comparison and cache write. Keep GM network waits outside it. Compare vehicle measurement times again before accepting an HTTP result. GPS has its own fix time.
+- Use a monotonic clock for timeouts and rate limits. Use GM timestamps for measurement ordering and HA receipt time for display. Pending command references remain in memory only.
+
+## Adding a measurement
+
+Check the source, identity, units, range and timestamps first. Add shared validation in `telemetry.py` or `ev_metrics.py`, then map the relevant response shapes in `ev_push.py` or `status_poll.py`. Check cache restore in `snapshot.py` and the platform's unique ID and display units. A field visible in diagnostic history alone has no effect on a sensor.
+
+Use [the fixtures](ha_tests) to exercise the entity and reload path. `test_native_push.py` covers push and status races, `test_chevy_on_demand.py` covers setup, readings and controls, `test_push_client.py` covers decoding and `test_privacy.py` covers sensitive data handling.

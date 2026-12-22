@@ -1,20 +1,38 @@
 """Readings and support from the latest vehicle snapshot."""
 
-from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN, SensorDeviceClass, SensorEntity, SensorEntityDescription
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+)
 from homeassistant.const import (
-    CONF_UNIT_OF_MEASUREMENT, PERCENTAGE, EntityCategory, UnitOfElectricPotential, UnitOfEnergy, UnitOfEnergyDistance,
-    UnitOfLength, UnitOfPressure, UnitOfTemperature,
+    CONF_UNIT_OF_MEASUREMENT,
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfElectricPotential,
+    UnitOfEnergy,
+    UnitOfEnergyDistance,
+    UnitOfLength,
+    UnitOfPressure,
+    UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from . import DOMAIN, EV_REFRESH_STATUS, MANUAL_REFRESH_STATUS, ChevyConfigEntry, OnDemandCoordinator
+from . import (
+    DOMAIN,
+    EV_REFRESH_STATUS,
+    MANUAL_REFRESH_STATUS,
+    ChevyConfigEntry,
+    OnDemandCoordinator,
+)
+from .ev_metrics import CHARGE_STATES, IGNITION_STATES, PLUG_STATES
 from .notification_history import LIMIT
 from .telemetry import Scalar, number
 from .units import configured_unit
-from .vehicle import CHARGE_STATES, IGNITION_STATES, PLUG_STATES
 
 EV_DESCRIPTIONS = (
     SensorEntityDescription(key=EV_REFRESH_STATUS, name="Refresh EV telemetry status",

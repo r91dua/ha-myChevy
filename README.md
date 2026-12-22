@@ -150,7 +150,7 @@ python -m pip install -r requirements-test.txt
 python -m pytest --asyncio-mode=auto -q ha_tests
 ```
 
-The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`), message decoding (`push_client.py`), payload redaction (`payload.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
+Start with the [change checklist for contributors and coding agents](AGENTS.md). The [architecture guide](ARCHITECTURE.md) maps each module and traces a reading from GM to a Home Assistant entity. The [decision record](DECISIONS.md) explains command confirmation, disconnected polling, measurement timing and payload privacy.
 
 ### Publishing an update
 

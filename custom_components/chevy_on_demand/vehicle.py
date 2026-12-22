@@ -9,9 +9,23 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
+from .ev_metrics import Metrics
 from .gm_auth import GMAuth
-from .http import EV_HOST, GM_HOST, VIN_PATTERN, AuthError, CloudError, ResponseMetadata, request_json, trusted_url
-from .telemetry import FIELD_NAME, Scalar, VehicleHealth, coordinates, ev_extras, number, vehicle_health
+from .http import (
+    EV_HOST,
+    GM_HOST,
+    VIN_PATTERN,
+    AuthError,
+    CloudError,
+    ResponseMetadata,
+    request_json,
+    trusted_url,
+)
+from .telemetry import (
+    FIELD_NAME,
+    VehicleHealth,
+    vehicle_health,
+)
 
 GARAGE_URL = f"https://{GM_HOST}/API-10278/mbff/garage-assets/v1/assets"
 DETAILS_URL = f"https://{GM_HOST}/API-10276/mbff/vehicle-details/v1"
@@ -19,20 +33,6 @@ HEALTH_URL = f"https://{GM_HOST}/api/v1/vh/vehiclehealth/v1/healthstatus"
 EV_URL = f"https://{EV_HOST}/api/gmone/v1"
 APP_VERSION = "8.23.0"
 EV_VERSION = "8.23.0.8203"
-
-CHARGE_STATES = {
-    "active": "charging",
-    "charging": "charging",
-    "unconnected": "not_connected",
-    "disconnected": "not_connected",
-    "not_charging": "not_charging",
-    "paused": "paused",
-    "complete": "complete",
-    "completed": "complete",
-    "charge_complete": "complete",
-}
-IGNITION_STATES = ("off", "on")
-
 
 class CommandStatus(StrEnum):
     SUBMITTED = "submitted, vehicle execution unverified"
@@ -131,65 +131,6 @@ class Vehicle:
         electric = record.get("isElectric")
         return cls(vin.upper(), name or f"Vehicle ending {vin[-6:]}", make, model,
                    electric if isinstance(electric, bool) else None)
-
-
-def nonnegative(value: Any) -> float | None:
-    numeric = number(value)
-    return numeric if numeric is not None and numeric >= 0 else None
-
-
-@dataclass(frozen=True)
-class Metrics:
-    battery: float | None
-    range_km: float | None
-    charge_state: str | None
-    plug_status: str | None = None
-    charge_limit: float | None = None
-    battery_capacity: float | None = None
-    charge_mode: str | None = None
-    odometer: float | None = None
-    extra: dict[str, Scalar] = field(default_factory=dict)
-    location: tuple[float, float] | None = None
-
-    @property
-    def ignition(self) -> str | None:
-        value = self.extra.get("ign")
-        if isinstance(value, str) and (state := value.strip().lower()) in IGNITION_STATES:
-            return state
-        return None
-
-    @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> "Metrics":
-        battery = nonnegative(record.get("soc"))
-        if battery is not None and battery > 100:
-            battery = None
-        range_km = nonnegative(record.get("ravg"))
-        state = record.get("cstate")
-        charge_state = CHARGE_STATES.get(state.strip().lower()) if isinstance(state, str) else None
-        plug = record.get("cplug")
-        plug_status = PLUG_STATES.get(plug.strip().lower()) if isinstance(plug, str) else None
-        limit = nonnegative(record.get("tcl"))
-        mode = record.get("cmode")
-        extra = ev_extras(record)
-        location = coordinates(record)
-        if not any(value is not None for value in (battery, range_km, charge_state, plug_status, limit)) and not (extra or location):
-            raise CloudError(stage="charging", reason="missing_metrics")
-        return cls(
-            battery, range_km, charge_state, plug_status,
-            limit if limit is not None and 0 < limit <= 100 else None,
-            nonnegative(record.get("kwh")),
-            mode.strip() if isinstance(mode, str) and 0 < len(mode.strip()) <= 50 else None,
-            nonnegative(record.get("odo")),
-            extra,
-            location,
-        )
-
-
-PLUG_STATES = {
-    "connected": "connected", "connect": "connected", "plugged": "connected",
-    "disconnected": "disconnected", "disconnect": "disconnected",
-    "unconnected": "disconnected", "unplugged": "disconnected",
-}
 
 
 class Command(StrEnum):

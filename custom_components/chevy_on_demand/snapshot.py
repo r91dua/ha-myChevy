@@ -5,9 +5,17 @@ from typing import Any
 
 from homeassistant.util import dt as dt_util
 
+from .ev_metrics import Metrics
 from .http import CloudError
-from .telemetry import FIELD_NAME, Scalar, VehicleHealth, diagnostic_name, number, scalar
-from .vehicle import Command, ControlSupport, Metrics
+from .telemetry import (
+    FIELD_NAME,
+    Scalar,
+    VehicleHealth,
+    diagnostic_name,
+    number,
+    scalar,
+)
+from .vehicle import Command, ControlSupport
 
 
 @dataclass

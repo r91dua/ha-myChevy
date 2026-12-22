@@ -2,9 +2,15 @@
 
 from datetime import datetime
 
-from .ev_push import merge_ev_record, reported_time, validated_fields
+from .ev_metrics import merge_ev_record, reported_time, validated_fields
 from .snapshot import Snapshot
-from .telemetry import HEALTH_READINGS, coordinates, diagnostic_name, number, vehicle_health
+from .telemetry import (
+    HEALTH_READINGS,
+    coordinates,
+    diagnostic_name,
+    number,
+    vehicle_health,
+)
 
 # Both API generations occur in OnStar responses. Only these fields are
 # measurements. In particular, a successful lock command is not a lock sensor.
@@ -53,6 +59,8 @@ def _timestamp(data: dict) -> float | None:
     for key in ("utc", "ts", "cts", "timestamp"):
         if key in data:
             value = data[key]
+            # Zero marks an invalid timestamp. Only a missing one may inherit
+            # a parent clock or qualify as an undated partial update.
             return reported_time({"utc": value, "ts": value}) or 0
     return None
 
@@ -113,6 +121,25 @@ def _diagnostics(part: dict, current: Snapshot, now: float) -> tuple[list, dict]
     return health, ev
 
 
+def _ev_fields(part: dict, ev: dict, now: float, old_gps: float | None) -> dict:
+    """Combine diagnostic and direct readings without moving a newer GPS fix backward."""
+    record = {**ev, **part}
+    position = part.get("position")
+    if isinstance(position, dict) and coordinates(position):
+        record.update(lat=position["lat"], lng=position["lng"])
+        if (fix := _timestamp(position)) is not None:
+            record["gpsutc"] = fix
+        velocity = part.get("velocity")
+        if isinstance(velocity, dict) and number(velocity.get("spdInKph")) is not None:
+            record["gpsspd"] = velocity["spdInKph"]
+    values = validated_fields(record)
+    fix = number(values.get("gpsutc"))
+    if fix is not None and (fix > now + 300 or (old_gps is not None and fix < old_gps)):
+        for key in ("lat", "lng", "gpsutc", "gpsspd", "dir"):
+            values.pop(key, None)
+    return values
+
+
 def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electric: bool) -> str | None:
     """Merge only supplied values. Keep the original clocks for undated partial data."""
     previous = reported_time(snapshot.metrics.extra) if snapshot.metrics else None
@@ -125,6 +152,8 @@ def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electr
         stamp = _timestamp(part)
         if stamp is not None and not 946684800 <= stamp <= now.timestamp() + 300:
             continue
+        # Health elements can carry their own clocks. Check them independently
+        # before ignoring an old EV sample in the same response.
         health, ev = _diagnostics(part, snapshot, now.timestamp())
         diagnostics.extend(health)
         if stamp is not None and previous is not None and stamp <= previous:
@@ -132,20 +161,7 @@ def merge_status(snapshot: Snapshot, parts: list[dict], now: datetime, *, electr
             continue
         if not electric:
             continue
-        record = {**ev, **part}
-        position = part.get("position")
-        if isinstance(position, dict) and coordinates(position):
-            record.update(lat=position["lat"], lng=position["lng"])
-            if (fix := _timestamp(position)) is not None:
-                record["gpsutc"] = fix
-            velocity = part.get("velocity")
-            if isinstance(velocity, dict) and number(velocity.get("spdInKph")) is not None:
-                record["gpsspd"] = velocity["spdInKph"]
-        values = validated_fields(record)
-        fix = number(values.get("gpsutc"))
-        if fix is not None and (fix > now.timestamp() + 300 or (old_gps is not None and fix < old_gps)):
-            for key in ("lat", "lng", "gpsutc", "gpsspd", "dir"):
-                values.pop(key, None)
+        values = _ev_fields(part, ev, now.timestamp(), old_gps)
         if _EV_VALUES.intersection(values):
             fields.update(values)
 
