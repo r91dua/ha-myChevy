@@ -10,7 +10,6 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 
-from firebase_messaging import FcmPushClient
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
@@ -20,6 +19,7 @@ from .http import CloudError
 from .notification_history import Notification, NotificationHistory
 from .notifications import classify, digest, notification_type
 from .push_api import Notifications
+from .push_client import ChevroletPushClient
 from .storage import push_store
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ class PushManager:
         self.store = push_store(hass, entry)
         self.vehicle = digest(coordinator.vin)
         self.history = NotificationHistory(hass, entry, self.vehicle)
-        self.attributes = {"registration": "disabled", "messages": 0}
+        self.attributes = {"registration": "disabled", "messages": 0, "discarded_messages": 0}
         self.connected = False
         self.entity_id = None
         self.notify = None
@@ -170,7 +170,9 @@ class PushManager:
             return
         while True:
             self._state("registered")
-            client = FcmPushClient(self._receive, firebase_settings(), credentials)
+            client = ChevroletPushClient(
+                self._receive, firebase_settings(), credentials, on_discard=self._discard
+            )
             try:
                 await client.start()
                 while client.do_listen and client.tasks and not any(t.done() for t in client.tasks):
@@ -209,6 +211,17 @@ class PushManager:
         if monotonic() < self._next_read:
             return "cooldown"
         return "pending"
+
+    @callback
+    def _discard(self, stage: str) -> None:
+        """Expose skipped deliveries separately from successfully received alerts."""
+        self.attributes["discarded_messages"] += 1
+        self.attributes["last_discard_stage"] = stage
+        self.attributes["last_discarded_at"] = dt_util.utcnow().isoformat()
+        if self.attributes["discarded_messages"] == 1:
+            _LOGGER.warning("Skipped an unreadable Chevrolet push message at %s", stage)
+        if self.notify:
+            self.notify()
 
     @callback
     def _receive(self, payload, persistent_id, context):

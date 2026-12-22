@@ -61,6 +61,7 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 With push enabled, the integration registers its own receiver in the background after setup. No phone relay is needed. Open the vehicle's **Diagnostic** section.
 
 - **Push connection** shows the Google connection. Check `registration`, `gm_device_listed` and `charging_alerts`. A connected receiver does not guarantee delivery. The message counter resets on reload.
+- **Unreadable notifications** are skipped individually. Check `discarded_messages`, `last_discard_stage` and `last_discarded_at` on **Push connection**. Counts reset on reload. A skipped message cannot be recovered from HA history and does not trigger a vehicle read.
 - **Notification history** counts up to 50 notifications. Its `notifications` attribute lists the newest first, including receipt time, alert type, vehicle match and read outcome. It survives normal restarts and reauthentication. Only new deliveries are recorded.
 - Listen for `chevy_push_received` in **Developer Tools → Events**. Recognized labels include charging started, completed and interrupted. GM decides which messages are sent. Use these as hints and check the readings before acting.
 
@@ -94,7 +95,7 @@ python -m pip install -r requirements-test.txt
 python -m pytest --asyncio-mode=auto -q ha_tests
 ```
 
-The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
+The integration separates browser sign-in (`gm_auth/`), GM requests and vehicle data (`http.py`, `vehicle.py`, `telemetry.py`), private persistence (`storage.py`, `snapshot.py`), Google enrollment (`google_receiver.py`), GM notification registration (`push_api.py`), listener lifecycle (`push.py`), message decoding (`push_client.py`) and notification handling (`notifications.py`, `notification_history.py`). The platform modules expose entities.
 
 ### Publishing an update
 

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
+from firebase_messaging.proto.mcs_pb2 import DataMessageStanza
 from homeassistant import config_entries
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
@@ -58,8 +59,8 @@ def network():
         patch.object(push.Notifications, "register", AsyncMock()) as register,
         patch.object(push.Notifications, "unregister", AsyncMock()) as unregister,
         patch.object(push, "google_receiver", AsyncMock(return_value=RECEIVER)) as google,
-        patch.object(push.FcmPushClient, "_listen", listen),
-        patch.object(push.FcmPushClient, "is_started", return_value=True),
+        patch.object(push.ChevroletPushClient, "_listen", listen),
+        patch.object(push.ChevroletPushClient, "is_started", return_value=True),
     ):
         yield SimpleNamespace(clients=clients, google=google, register=register, unregister=unregister,
                               lookup=lookup, reads=reads, commands=commands)
@@ -122,6 +123,42 @@ async def test_automatic_after_login_and_reauth(hass):
         net.unregister.assert_awaited_once()
         assert await token_store(hass, entry.unique_id).async_load() is None
         assert await push.push_store(hass, entry).async_load() is None
+
+
+async def test_unreadable_delivery_does_not_disconnect_or_refresh(hass, caplog):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        registry = er.async_get(hass)
+        sensor = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{VIN}_push_connection")
+        history = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+        bad = DataMessageStanza(persistent_id="private-bad-id", raw_data=b"private-payload")
+        bad.app_data.add(key="crypto-key", value="dh=private-invalid!")
+        bad.app_data.add(key="encryption", value="salt=AA")
+        listener._handle_data_message(bad)
+        await hass.async_block_till_done()
+        status = hass.states.get(sensor)
+        assert status.state == "on" and status.attributes["registration"] == "registered"
+        assert status.attributes["discarded_messages"] == 1
+        assert status.attributes["last_discard_stage"] == "metadata"
+        assert status.attributes["last_discarded_at"]
+        assert status.attributes["messages"] == 0 and hass.states.get(history).state == "0"
+        assert not events
+        net.reads.assert_awaited_once_with(VIN)
+        for private in ("private-bad-id", "private-payload", "private-invalid"):
+            assert private not in str((status, hass.states.get(history), caplog.text))
+
+        # The next good alert still follows the usual VIN, cooldown and history rules.
+        listener.callback({"vin": VIN, "notificationType": "completed"}, "next", None)
+        await hass.async_block_till_done()
+        assert hass.states.is_state(sensor, "on")
+        assert hass.states.get(sensor).attributes["messages"] == 1
+        assert hass.states.get(history).state == "1" and len(events) == 1
+        assert net.reads.await_count == 2
+        net.register.assert_awaited_once()
+        assert net.clients.empty()
+        await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_failed_gm_registration_reuses_receiver(hass, caplog):
