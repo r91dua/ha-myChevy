@@ -15,6 +15,8 @@ This integration can send real vehicle commands. Use an account and vehicle you 
 
 When **Save redacted notification payloads** is enabled, new history entries include redacted JSON in the private HA store and in the sensor's `notifications` attribute. Field names, command results and vehicle readings can still reveal activity. Anyone able to read that sensor can inspect the data. Do not post it publicly. The integration excludes the notification list from HA Recorder and keeps payloads out of its custom push events. Turning the option off clears saved copies from this history, including after an interrupted shutdown. It cannot erase previous backups or copies collected by other software.
 
+EV responses can include readings inside a JSON string in `silentContent`. Capture applies the same filtering after decoding and on reload. Request references (`ref`), message text, VINs and sender IDs stay masked. Malformed content is never saved as raw text.
+
 The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
 
 ## Client settings and account separation

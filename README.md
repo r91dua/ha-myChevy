@@ -73,14 +73,24 @@ Open the vehicle's **Diagnostic → Notification history → Details** and expan
 
 ```json
 {
+  "priority": "high",
   "data": {
-    "type": "EV_COMMAND_RESPONSE",
-    "command": "getVehicleChargingMetrics",
-    "status": "SUCCESS",
-    "vin": "[redacted]"
+    "eventCode": "EV_COMMAND_RESPONSE",
+    "serviceCode": "SILENT_PUSH",
+    "vin": "[redacted]",
+    "moreInfo": "true",
+    "silentContent": {
+      "ref": "[redacted]",
+      "success": true,
+      "results": [{"soc": 71, "cstate": "ACTIVE", "cplug": "connected"}]
+    }
   }
 }
 ```
+
+For an EV command response, look under `payload.data.silentContent`. The integration decodes up to two layers of JSON. When `success` is true, the first result may include charge percentage (`soc`), charging state (`cstate`) and plug status (`cplug`). A failure may include an error code. GM may omit the command name or any of these readings.
+
+The `moreInfo` flag is saved for inspection. It does not trigger a lookup. Capturing a command response only updates diagnostics. The integration does not use it to overwrite vehicle sensors or confirm a specific command. Updating cannot recover previously redacted fields.
 
 The integration retains the field structure, recognized commands and statuses, and selected readings such as state of charge. It masks identifiers, credentials, coordinates, arbitrary text and unrecognized values. Large or deeply nested data may show `[truncated]`. Each redacted copy is limited to 2 KiB. Anyone with access to this sensor can see these details.
 

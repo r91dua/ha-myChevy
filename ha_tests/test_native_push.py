@@ -449,6 +449,75 @@ async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
         assert await history_store(hass, entry).async_load() is None
 
 
+async def test_silent_ev_response_history_and_reload(hass):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=True)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        entity = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+        data = {"eventCode": "EV_COMMAND_RESPONSE", "serviceCode": "SILENT_PUSH",
+                "moreInfo": "true", "vin": VIN, "messageId": "private-message"}
+        listener.callback({"data": dict(data, silentContent='{"bad":')}, "bad", None)
+        result = {"soc": 71, "cstate": "ACTIVE", "cplug": "connected", "ravg": 248.5, "tcl": 80}
+        response = {"ref": "private-ref", "success": True,
+                    "results": [dict(result, lat=12.345, lng=67.89, token="private-token")]}
+        encoded = json.dumps(json.dumps(response))
+        source = {"priority": "high", "data": dict(data, silentContent=encoded), "from": "private-sender"}
+        listener.callback(source, "good", None)
+        newest, prior = hass.states.get(entity).attributes["notifications"]
+        assert prior["payload"]["data"]["silentContent"] == REDACTED
+        assert newest["kind"] == "command_response" and newest["vehicle_match"] == "matched"
+        assert newest["refresh_result"] == "not_applicable" and not newest["refresh_triggered"]
+        safe = {"ref": REDACTED, "success": True,
+                "results": [dict(result, lat=REDACTED, lng=REDACTED, token=REDACTED)]}
+        assert newest["payload"] == {
+            "priority": "high", "from": REDACTED,
+            "data": dict(data, vin=REDACTED, messageId=REDACTED, silentContent=safe),
+        }
+        assert source["data"]["silentContent"] == encoded
+        assert len(events) == 2 and all("payload" not in event.data for event in events)
+        assert entry.runtime_data.push.connected
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        assert hass.states.get(entity).attributes["notifications"] == [newest, prior]
+        stored = await history_store(hass, entry).async_load()
+        assert stored["records"][0]["payload"] == newest["payload"]
+        assert "private-" not in str(stored) and VIN not in str(stored)
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("layers", [0, 1, 2])
+async def test_silent_failure_and_private_fields(layers):
+    body = {"success": False, "error": 408, "message": "locked", "ref": "success",
+            "clientRequestId": "accepted", "command": "getVehicleChargingMetrics"}
+    encoded = body
+    for _ in range(layers):
+        encoded = json.dumps(encoded)
+    result = redacted_payload({"silentContent": encoded, "moreInfo": False, "priority": "normal"})
+    assert result == {"silentContent": dict(body, message=REDACTED, ref=REDACTED, clientRequestId=REDACTED),
+                      "moreInfo": False, "priority": "normal"}
+    assert result == redacted_payload(result)
+
+
+async def test_silent_content_limits():
+    for raw in (json.dumps(json.dumps(json.dumps({"success": True}))), "private-text",
+                json.dumps("private-text"), "true", None, "{" * 2000):
+        src = {"silentContent": raw, "priority": "private-text", "serviceCode": "private-text"}
+        assert redacted_payload(src) == dict.fromkeys(src, REDACTED)
+    assert redacted_payload({"silentContent": "x" * 8193}) == {"silentContent": TRUNCATED}
+    extra = {"extra" * 9 + chr(65 + n) + suffix: "private-text" for n in range(26) for suffix in "abc"}
+    raw = {"results": [dict(extra, soc=72, cstate="charging")], "success": True}
+    src = {"data": {"silentContent": json.dumps(raw), "moreInfo": "true",
+                    "serviceCode": "SILENT_PUSH", "eventCode": "EV_COMMAND_RESPONSE"}}
+    result = redacted_payload(src)
+    assert TRUNCATED in str(result) and "private-text" not in str(result)
+    assert len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES
+    assert result["data"]["serviceCode"] == "SILENT_PUSH" and result["data"]["moreInfo"] == "true"
+    content = result["data"]["silentContent"]
+    assert content["success"] and content["results"][0]["soc"] == 72
+    assert result == redacted_payload(result)
+
+
 async def test_capture_on_initial_setup_and_eviction(hass):
     with network() as net:
         entry = await login(hass, save_notification_payloads=True)

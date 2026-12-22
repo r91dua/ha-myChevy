@@ -17,15 +17,22 @@ _FIELD = re.compile(r"[a-zA-Z_][a-zA-Z_.-]{0,47}")
 _PRIVATE = re.compile(
     r"vin|account|address|auth|cookie|credential|customer|device|email|identity|private|"
     r"latitude|longitude|location|password|phone|profile|secret|signature|token|"
-    r"user|(?:id|key|pin|url|uri)$|^(?:lat|lng|lon|gps|coordinates)$"
+    r"user|(?:id|key|pin|url|uri)$|^(?:lat|lng|lon|gps|coordinates|from|ref|message)$"
 )
 _PERCENT = {
     "soc", "stateofcharge", "battery", "batterylevel", "batterypercent",
     "batterypercentage", "chargelimit", "chargelevel", "targetchargelevel", "tcl",
 }
-_NUMBER = {"voltage", "chargevoltage", "power", "kw", "kwh", "range", "ravg", "minutesremaining"}
-_CODES = {"code", "statuscode", "errorcode", "resultcode", "responsecode", "httpstatus"}
+_NUMBER = {"voltage", "chargevoltage", "power", "kw", "kwh", "range", "ravg", "tclravg", "minutesremaining"}
+_CODES = {"code", "error", "statuscode", "errorcode", "resultcode", "responsecode", "httpstatus"}
 _NUMERIC = _PERCENT | _NUMBER | _CODES
+# Visit the envelope and useful EV fields before optional data can exhaust the
+# capture budget. Preserve the order of results, especially the first record.
+_ORDER = {name: i for i, name in enumerate((
+    "priority", "data", "eventCode", "serviceCode", "moreInfo", "silentContent",
+    "success", "error", "command", "status", "results", "soc", "cstate", "cplug",
+    "tcl", "ravg", "kwh", "cmode", "ign",
+))}
 
 
 def _normalized(value: str) -> str:
@@ -58,6 +65,10 @@ _LABELS.update(_normalized(label) for aliases in COMMAND_NAMES.values() for labe
 def _scalar(name: str, value: object):
     if value is None or isinstance(value, bool):
         return value
+    if name == "priority" and str(value).lower() in {"high", "normal", "0", "1", "2", "5", "10"}:
+        return value
+    if name == "servicecode" and value == "SILENT_PUSH":
+        return value
     if isinstance(value, str) and len(value) <= 64:
         if value.isascii() and _normalized(value) in _LABELS:
             return value
@@ -68,6 +79,36 @@ def _scalar(name: str, value: object):
                 return REDACTED
             return value
     return REDACTED
+
+
+def _silent_content(value: object):
+    """Decode at most two JSON layers, including an escaped JSON object."""
+    for _ in range(2):
+        if not isinstance(value, str):
+            break
+        if len(value) > 8192:
+            return TRUNCATED
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return REDACTED
+    # A third layer or a scalar is not an EV response. Never retain raw text.
+    return value if isinstance(value, dict) else REDACTED
+
+
+def _bounded(result: dict) -> dict:
+    """Trim low-priority trailing fields before dropping an entire response."""
+    if len(json.dumps(result, separators=(",", ":"))) <= MAX_BYTES:
+        return result
+    marker = {"_truncated": TRUNCATED}
+    while len(json.dumps(result | marker, separators=(",", ":"))) > MAX_BYTES:
+        container = result
+        key = next(reversed(result))
+        while isinstance(child := container[key], (dict, list)) and child:
+            container = child
+            key = next(reversed(child)) if isinstance(child, dict) else -1
+        container.pop(key)
+    return result | marker
 
 
 def redacted_payload(payload: object) -> dict | None:
@@ -87,21 +128,25 @@ def redacted_payload(payload: object) -> dict | None:
         # to their contents instead of exposing the original serialized string.
         if isinstance(value, str) and value == REDACTED:
             return REDACTED
-        if isinstance(value, str) and len(value) <= 8192 and value.lstrip().startswith(("{", "[")):
+        if name == "silentcontent":
+            value = _silent_content(value)
+            if not isinstance(value, dict):
+                return value
+        elif isinstance(value, str) and len(value) <= 8192 and value.lstrip().startswith(("{", "[")):
             try:
                 value = json.loads(value)
             except (ValueError, RecursionError):
                 return REDACTED
         if isinstance(value, dict):
             result = {}
-            for key, child in value.items():
+            for key in sorted(value, key=lambda k: _ORDER.get(k, len(_ORDER))):
                 if remaining <= 0:
                     result["_truncated"] = TRUNCATED
                     break
                 if not isinstance(key, str) or not _FIELD.fullmatch(key):
                     result["_redacted"] = REDACTED
                     continue
-                result[key] = visit(child, _normalized(key), depth + 1)
+                result[key] = visit(value[key], _normalized(key), depth + 1)
             return result
         if isinstance(value, list):
             items = []
@@ -114,9 +159,6 @@ def redacted_payload(payload: object) -> dict | None:
         return _scalar(name, value)
 
     try:
-        result = visit(payload, "", 0)
-        if len(json.dumps(result, separators=(",", ":"))) > MAX_BYTES:
-            return {"_truncated": TRUNCATED}
-        return result
+        return _bounded(visit(payload, "", 0))
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None
