@@ -20,6 +20,7 @@ from .command_push import CommandReply
 from .commands import CommandManager
 from .ev_metrics import Metrics, merge_ev_record, reported_time
 from .ev_push import EVResponse
+from .ev_session import error_detail
 from .http import AuthError, CloudError
 from .notification_history import Notification
 from .push import PushManager
@@ -154,7 +155,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                         and result.status == "Completed"
                     ):
                         return
-                    raise HomeAssistantError(f"GM EV refresh failed. {err}.") from None
+                    raise HomeAssistantError(f"GM EV refresh failed. {error_detail(err)}.") from None
                 except OSError:
                     raise HomeAssistantError("Could not save the Chevrolet session.") from None
                 finally:
@@ -251,7 +252,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 result = await load(self.vin)
             except CloudError as err:
                 self.record_retry(err)
-                snapshot.errors[name] = str(err)
+                snapshot.errors[name] = error_detail(err)
                 return None
             snapshot.completed_reads += 1
             snapshot.fetched_at[name] = dt_util.utcnow().isoformat()

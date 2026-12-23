@@ -385,6 +385,65 @@ async def test_manual_refresh_status_reports_running_and_errors(hass: HomeAssist
         assert entry.runtime_data.update_interval is None
 
 
+@pytest.mark.parametrize(("problem", "expected"), [
+    ("transport", "EV session connection failed or timed out"),
+    ("header", "EV session token header was empty, ambiguous or invalid"),
+    ("denial", "GM reported an EV session error"),
+    ("http", "Opening the EV session returned GM HTTP 403"),
+])
+async def test_session_failure_on_read_and_limit_stops_before_write(
+    hass: HomeAssistant, problem: str, expected: str,
+) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
+    )
+    entry.add_to_hass(hass)
+    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+
+    async def respond(_session, method, url, _host, *, response_metadata, stage, **kwargs):
+        assert stage == "ev_session" and method == "POST" and url.endswith("/initSession")
+        if problem == "transport":
+            raise CloudError(stage=stage, reason="transport")
+        if problem == "http":
+            raise CloudError(403, stage=stage)
+        if problem == "denial":
+            return {"success": False, "error": "private fixture message"}
+        response_metadata.ev_token = ""
+        return {"results": [{"loginResponse": {"token": "private fixture token"},
+                              "getVehicleChargingMetricsResponse": {"vehicleId": "fixture-car"}}]}
+
+    with (
+        patch("custom_components.chevy_on_demand.token_store", return_value=store),
+        patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture")),
+        patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport({Command.SET_LIMIT: "eligible"}))),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", side_effect=respond) as request,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        coordinator.client.auth.authorized_vins = [TEST_VIN]
+        coordinator.async_set_updated_data(Snapshot(
+            metrics=Metrics.from_record({"soc": 73, "tcl": 80}), fetched_at={"charging": DIAGNOSTIC_TIME},
+        ))
+        assert await coordinator.async_read_now() == "Partial"
+        assert coordinator.data.cached_sources == {"charging"}
+        assert coordinator.data.fetched_at["charging"] == DIAGNOSTIC_TIME
+        assert coordinator.data.metrics.battery == 73
+        assert coordinator.data.errors == {"charging": expected}
+        registry = er.async_get(hass)
+        read_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_{MANUAL_REFRESH_STATUS}")
+        assert hass.states.get(read_id).attributes["detail"] == f"Charging ({expected})"
+        with pytest.raises(HomeAssistantError):
+            await coordinator.async_send(Command.SET_LIMIT, 85)
+        command_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_result")
+        assert hass.states.get(command_id).state == f"Set charge limit: {expected}"
+        assert request.await_count == 2
+        assert coordinator.client.known_ev_id(TEST_VIN) is None
+        assert "private fixture" not in repr(coordinator.data.as_cache())
+
+
 async def test_polling_interval_changes_and_respects_gm_cooldown(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=account_key("fixture"), minor_version=CONFIG_ENTRY_MINOR_VERSION,

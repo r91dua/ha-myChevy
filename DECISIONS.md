@@ -48,6 +48,12 @@ GM One responses can carry a replacement session token. Accept the header only f
 
 Use JWT `exp` only to schedule cache invalidation, with a 30-second margin. Opaque tokens or tokens without expiry retain the 30-minute fallback. An unchanged header cannot extend that fallback. Only the next independent operation can open another session. There is no background keepalive. GM enforces authorization. The account login flow and scopes are unchanged. No evidence establishes that token rotation caused either 403.
 
+## Distinguish EV session setup from charge-limit submission in 0.5.16
+
+On the test Equinox, 0.5.15 reported a partial read with cached charging data and then failed to open the EV session for a target change. The recorded message cannot distinguish a connection problem from a rejected session response. The target submission was never reached. The earlier HTTP 403 during submission remains a separate issue.
+
+Use the same fixed session labels for reads, explicit refreshes and commands. Keep GM login responses, decoder exceptions and credentials out of diagnostics. Preserve validation, cached values and timestamps. A stored read can exercise session setup without issuing a charge command.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

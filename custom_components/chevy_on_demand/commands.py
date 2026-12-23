@@ -9,6 +9,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .charge_check import ChargeCheck
 from .command_push import CommandReply
+from .ev_session import error_detail
 from .http import AuthError, CloudError
 from .storage import DOMAIN
 from .vehicle import (
@@ -31,7 +32,6 @@ _MAX_EARLY_REPLIES = 8
 
 _STAGE_LABELS = {
     "command_eligibility": "Checking eligibility",
-    "ev_session": "Opening the EV session",
     "ev_command": "Submitting the EV command",
     "vehicle_command": "Submitting the command",
     "gm_token_exchange": "Opening the GM vehicle session",
@@ -140,16 +140,14 @@ class CommandManager:
 
     async def _submission_error(self, command: Command, err: CloudError) -> str:
         """Only explicit eligibility or route changes should disable controls."""
+        if err.stage == "ev_session":
+            return error_detail(err)
         support = self.coordinator.data.capability
         match err.reason:
-            case "unexpected_vehicle" if err.stage == "ev_session":
-                return "GM EV session did not match the selected vehicle"
             case "unexpected_command_response":
                 return "GM reply did not match the charging request"
             case "command_response_error" if command in CHARGING_CONTROLS:
                 return "GM reported a charging error"
-            case "ev_session_expired":
-                return "GM returned an expired or expiring EV session"
             case "charging_permission_disabled":
                 support.controls[command] = "EV_DEFAULT_CHRG disabled"
                 support.ev_default_chrg = "disabled"

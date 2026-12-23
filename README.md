@@ -15,7 +15,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
 | Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
-| Charge limit and Charge now | The test Equinox returned 403 on earlier GM One and EV v3 charge-limit attempts. Session updates in 0.5.15 and Charge now have only been tested with simulated responses. |
+| Charge limit and Charge now | Earlier charge-limit attempts returned HTTP 403. On 0.5.15, EV session setup failed before submission. The new 0.5.16 diagnostics and Charge now have only been tested with simulated responses. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
 
@@ -157,7 +157,7 @@ To verify a response, check **Diagnostic → Notification history**. A recognize
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 
-### Testing charging controls in 0.5.15
+### Testing charging controls
 
 **Charge limit** uses GM One `performSetChargingSettings` again. There is no v3 charge-limit write or second attempt. The test Equinox returned HTTP 403 with both previous implementations. The updated session handling has passed offline tests. A live fix remains unconfirmed.
 
@@ -173,7 +173,11 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 
 Session fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
 
-Try a single supported target change and check **Last remote command**. If GM denies the request, stop. A 403 alone gives no further reason. Share only the diagnostic labels above and the error code. Keep full payloads, identifiers and tokens private.
+If **Read vehicle data status** is **Partial**, check its `detail` attribute and **Vehicle data status** → `cached_sources`. If charging is cached, the displayed target and battery level may be old. A connected push receiver does not confirm that the EV session opened.
+
+Version 0.5.16 distinguishes connection failures from EV session validation errors that appeared as **GM response unavailable** in 0.5.15. If opening the EV session fails, HA stops before sending the target. Use a single **Read vehicle data** to diagnose session setup and wait for fresh charging data before testing a target change.
+
+After a successful read, try a single supported target change and check **Last remote command**. If GM denies the request, stop. A 403 alone gives no further reason. Share only the diagnostic labels above and the error code. Keep full payloads, identifiers and tokens private.
 
 - **Charge limit** sets the battery target percentage. Use a value your car offers, such as 80, 90 or 100. Check which charging location profile the vehicle is using. The number displays the last measured target. Charging power is a separate setting.
 - **Charge now** requests a one-time override. Test when plugged in, below the target and waiting for a schedule. The button sends no schedule or charging mode changes. A delayed mode can remain selected during active charging.

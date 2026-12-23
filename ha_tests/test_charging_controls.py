@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 import jwt
 import pytest
 
-from custom_components.chevy_on_demand.ev_session import EVSession
+from custom_components.chevy_on_demand.ev_session import EVSession, error_detail
 from custom_components.chevy_on_demand.http import GM_HOST, CloudError, ResponseMetadata
 from custom_components.chevy_on_demand.snapshot import Snapshot
 from custom_components.chevy_on_demand.vehicle import (
@@ -292,6 +292,31 @@ async def test_target_permission_is_vehicle_specific(rows, expected):
 def session_token(exp):
     """Generate a short-lived fixture locally. No production credentials."""
     return jwt.encode({"exp": exp}, token_bytes(32), algorithm="HS256")
+
+
+@pytest.mark.parametrize(("problem", "expected"), [
+    ("success", "Unrecognized EV session success flag"),
+    ("expiry", "Unrecognized EV session expiry format"),
+    ("jwt", "Could not read EV session JWT metadata"),
+    ("missing", "EV session response lacked a usable login token"),
+    ("vehicle", "EV session did not include a vehicle ID"),
+])
+async def test_invalid_session_reports_only_fixed_labels(problem, expected):
+    response = ev_login([])
+    item = response["results"][0]
+    if problem == "success":
+        item["success"] = "true"
+    elif problem == "expiry":
+        item["loginResponse"]["token"] = session_token("unsupported fixture expiry")
+    elif problem == "jwt":
+        item["loginResponse"]["token"] = "private.fixture.data"
+    elif problem == "missing":
+        del item["loginResponse"]
+    elif problem == "vehicle":
+        del item["getVehicleChargingMetricsResponse"]
+    with pytest.raises(CloudError) as err:
+        EVSession.from_response(response, VIN, "test-sid")
+    assert error_detail(err.value) == expected
 
 
 async def test_expiry_reopens_session_only_on_the_next_requested_operation():
