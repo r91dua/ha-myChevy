@@ -418,6 +418,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 "ev_default_chrg": snapshot.capability.ev_default_chrg,
                 "gm_priv_scope": self.coordinator.client.auth.gm_priv_scope,
                 "charge_limit_priv": self.coordinator.client.auth.charge_limit_priv,
+                "gm_scope_diagnostics": self.coordinator.client.auth.scope_diagnostics,
                 **self.coordinator.client.ev_diagnostics(self.coordinator.vin),
                 "legacy_actions": [command.value for command in snapshot.capability.legacy_actions],
                 **snapshot.freshness("controls"),

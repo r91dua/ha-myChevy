@@ -139,3 +139,9 @@ This supersedes the single-command token lifetime in 0.5.19. The Android client 
 Keep one in-memory mobile token per entry. Only an eligible target can trigger the upgrade. Validate the selected VIN, lifetime and explicit grants for all base scopes plus `priv` before replacing the token under the account lock. Preserve the existing token on an incomplete or refused upgrade. Honor account revocation and cooldowns. Other calls, including background reads, reuse the current grant. Normal renewal requests only the ordinary scopes. Never save the mobile token or request a background privilege upgrade.
 
 Use the mobile generation to avoid pairing a new bearer with an old GM One session. Discard a late session if the mobile token changed during login. Check the target authorization again immediately before submitting. A 401 or 403 opening GM One for a target or submitting that target discards the rejected bearer without replaying the command. The next independent operation can renew normally.
+
+## Compare the two scope responses in 0.5.26
+
+On the test Equinox the 0.5.25 upgrade reported `priv` but omitted at least one required ordinary scope. HA stopped before sending the target. The old diagnostic labels could not identify the missing permission. The new comparison has offline coverage only.
+
+Start a fresh comparison at each ordinary mobile exchange. Replace the privileged section on a new upgrade attempt. After validating the token and vehicle, record the filtered response before the scope checks can reject the replacement. Keep unavailable fields null. Limit every list to fixed names and keep the two JWT claims separate. A claim cannot substitute for a missing response permission. Keep the 0.5.25 authorization rules, avoid extra exchanges and exclude the comparison from the integration stores.

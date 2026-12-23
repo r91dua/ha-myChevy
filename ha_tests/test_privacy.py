@@ -10,6 +10,7 @@ from custom_components.chevy_on_demand import DOMAIN, async_setup_entry
 from custom_components.chevy_on_demand.gm_auth import BrowserAttempt
 from custom_components.chevy_on_demand.gm_auth.gm_auth import _priv_scope_label
 from custom_components.chevy_on_demand.gm_auth.constants import AUTH_REDIRECT_URI
+from custom_components.chevy_on_demand.gm_auth.scope_diagnostics import UPGRADE_SCOPE, scope_report
 from custom_components.chevy_on_demand.http import AuthError
 from custom_components.chevy_on_demand.storage import (
     account_key, history_store, push_store, snapshot_store, token_store,
@@ -31,6 +32,29 @@ from custom_components.chevy_on_demand.storage import (
 ])
 def test_priv_scope_requires_an_exact_grant(scope, expected):
     assert _priv_scope_label(scope) == expected
+
+
+@pytest.mark.parametrize("invalid", [None, "", "priv,onstar", "priv\nuser", ["priv"], {"priv": True}])
+def test_missing_or_invalid_response_scopes_never_infer_grants_from_jwt(invalid):
+    report = scope_report(UPGRADE_SCOPE, invalid, {"scope": UPGRADE_SCOPE, "scp": ["user", "onstar"]})
+    assert report["returned"] is None and report["missing"] is None
+    assert report["jwt_scope"] == ["onstar", "gmoc", "user", "msso", "priv"]
+    assert report["jwt_scp"] == ["onstar", "user"]
+
+
+def test_scope_comparison_only_projects_known_names():
+    claims = {"scope": ["priv", "private@example.invalid", "priv"], "scp": "privileged USER private-name"}
+    report = scope_report(UPGRADE_SCOPE, "priv private-name onstar onstar user", claims)
+    assert report == {
+        "requested": ["onstar", "gmoc", "user", "msso", "priv"],
+        "returned": ["onstar", "user", "priv"],
+        "missing": ["gmoc", "msso"],
+        "jwt_scope": ["priv"],
+        "jwt_scp": [],
+    }
+    malformed = scope_report(UPGRADE_SCOPE, UPGRADE_SCOPE, {"scope": ["priv", {}], "scp": 1})
+    assert malformed["missing"] == []
+    assert malformed["jwt_scope"] is None and malformed["jwt_scp"] is None
 
 
 @pytest.mark.parametrize("field", ["access_token", "id_token", "refresh_token", "code", "state"])

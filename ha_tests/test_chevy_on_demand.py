@@ -525,7 +525,72 @@ async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAss
         await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
         check_catalog("unknown")
+        assert hass.states.get(catalog_id).attributes["gm_scope_diagnostics"] == {}
         assert request.await_count == 5
+
+
+async def test_catalog_compares_ordinary_and_rejected_upgrade_without_exposing_claims(hass, caplog):
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
+    )
+    entry.add_to_hass(hass)
+    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}),
+                            async_save=AsyncMock())
+    ordinary = mobile_exchange("onstar gmoc user msso")
+    upgrade = mobile_exchange("onstar gmoc user priv fixture-secret")
+    # Even a complete JWT list cannot replace a permission missing from the response.
+    upgrade["access_token"] = jwt.encode({
+        "vehs": [{"vin": TEST_VIN}], "scope": "onstar gmoc user msso priv",
+        "scp": ["priv", "fixture-secret"], "email": "private@example.invalid",
+    }, token_bytes(32), algorithm="HS256")
+    support = ControlSupport({Command.SET_LIMIT: "eligible"})
+    with (
+        patch("custom_components.chevy_on_demand.token_store", return_value=store),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=support)),
+        patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json",
+              side_effect=[ordinary, upgrade, CloudError(403), ordinary]) as exchange,
+        patch("custom_components.chevy_on_demand.vehicle.request_json") as send,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        owner = entry.runtime_data
+        auth = owner.client.auth
+        auth._ms_expires = time() + 3600
+        owner.async_set_updated_data(Snapshot(capability=support))
+        with pytest.raises(HomeAssistantError, match="lacks ordinary GM permissions"):
+            await owner.async_send(Command.SET_LIMIT, 85)
+        assert await auth.access_token() == ordinary["access_token"]
+        assert exchange.await_count == 2
+        send.assert_not_awaited()
+        catalog = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
+        attrs = hass.states.get(catalog).attributes
+        reports = attrs["gm_scope_diagnostics"]
+        base = ["onstar", "gmoc", "user", "msso"]
+        assert reports["ordinary"] == {
+            "requested": base, "returned": base, "missing": [], "jwt_scope": ["priv"], "jwt_scp": None,
+        }
+        assert reports["privileged"] == {
+            "requested": base + ["priv"], "returned": ["onstar", "gmoc", "user", "priv"],
+            "missing": ["msso"], "jwt_scope": base + ["priv"], "jwt_scp": ["priv"],
+        }
+        assert attrs["gm_priv_scope"] == "absent" and attrs["charge_limit_priv"] == "failed"
+        assert "gm_scope_diagnostics" not in repr(owner.data.as_cache())
+        for private in ("fixture-secret", "private@example.invalid", ordinary["access_token"], upgrade["access_token"]):
+            assert private not in repr((attrs, owner.data.as_cache(), entry.data, caplog.text))
+        store.async_save.assert_not_awaited()
+
+        # A refused later exchange must not display an earlier response as its own.
+        with pytest.raises(CloudError):
+            await auth.charge_limit_token(ordinary["access_token"], TEST_VIN)
+        refused = auth.scope_diagnostics["privileged"]
+        assert refused["requested"] == base + ["priv"]
+        assert all(refused[key] is None for key in ("returned", "missing", "jwt_scope", "jwt_scp"))
+        assert reports["privileged"]["missing"] == ["msso"]
+        auth._gm_expires = monotonic() - 1
+        await auth.access_token()
+        assert list(auth.scope_diagnostics) == ["ordinary"]
+        await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize(("result", "label"), [
@@ -588,6 +653,11 @@ async def test_charge_limit_upgrades_shared_token_only_on_full_grant(hass, resul
         catalog = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
         attrs = hass.states.get(catalog).attributes
         assert attrs["charge_limit_priv"] == label
+        if label == "present":
+            assert attrs["gm_scope_diagnostics"]["privileged"]["missing"] == []
+        if isinstance(result, dict) and result.get("scope") == "priv":
+            # The synthetic grant here is for a different vehicle.
+            assert attrs["gm_scope_diagnostics"]["privileged"]["returned"] is None
         assert attrs["gm_priv_scope"] == ("present" if label == "present" else "absent")
         assert "charge_limit_priv" not in repr(owner.data.as_cache())
         if isinstance(result, dict):

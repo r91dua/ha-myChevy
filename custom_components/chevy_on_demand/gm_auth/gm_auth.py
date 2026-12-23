@@ -10,6 +10,7 @@ import secrets
 import time
 from base64 import urlsafe_b64encode
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
 from math import isfinite
@@ -37,6 +38,7 @@ from .constants import (
     OIDC_ISSUER,
     SCOPE_STRING,
 )
+from .scope_diagnostics import UPGRADE_SCOPE, ScopeReport, response_words, scope_report
 
 SaveToken = Callable[[str], Awaitable[None]]
 
@@ -44,11 +46,10 @@ SaveToken = Callable[[str], Awaitable[None]]
 def _priv_scope_label(scope: object) -> str:
     """Report only an exact grant in the exchange response, never requested scopes."""
     # Missing or ambiguous metadata is not evidence that GM withheld a grant.
-    if not isinstance(scope, str) or not scope.isascii() or not scope.isprintable():
+    words = response_words(scope)
+    if words is None:
         return "unknown"
-    if not scope.strip() or any(char in scope for char in (',', '"', '\\')):
-        return "unknown"
-    return "present" if "priv" in scope.split() else "absent"
+    return "present" if "priv" in words else "absent"
 
 
 @dataclass
@@ -130,6 +131,7 @@ class GMAuth:
         # EV sessions can track a bearer replacement without keeping a copy.
         self.mobile_generation = 0
         self._gm_priv_scope = "unknown"
+        self._scope_reports: dict[str, ScopeReport] = {}
         self.charge_limit_priv = "not_requested"
         self.authorized_vins: list[str] = []
         self._ms_token = ""
@@ -258,6 +260,11 @@ class GMAuth:
         await self._accept(tokens, nonce=attempt.nonce)
 
     @property
+    def scope_diagnostics(self) -> dict[str, ScopeReport]:
+        """HA may retain previous states, so never mutate a published comparison."""
+        return deepcopy(self._scope_reports)
+
+    @property
     def gm_priv_scope(self) -> str:
         """Describe the current GM token for display only. Never authorize a request here."""
         if self._revoked or not self._gm_token or time.monotonic() >= self._gm_expires:
@@ -339,6 +346,8 @@ class GMAuth:
         )
 
     async def _exchange(self) -> str:
+        # A new ordinary exchange starts a new comparison, even on failure.
+        self._scope_reports = {"ordinary": scope_report(GM_TOKEN_SCOPE)}
         try:
             result = await self._request_mobile_token(GM_TOKEN_SCOPE)
         except CloudError as error:
@@ -350,12 +359,17 @@ class GMAuth:
 
     def _install_mobile_token(self, result: dict[str, Any], *, upgrade_vin: str | None = None) -> str:
         """Validate before replacing the one shared mobile token under the account lock."""
-        token, lifetime, vins = self._parse_mobile_token(result)
+        token, lifetime, vins, claims = self._parse_mobile_token(result)
         scope = result.get("scope")
         grant = _priv_scope_label(scope)
-        if upgrade_vin is not None:
+        if upgrade_vin is None:
+            self._scope_reports["ordinary"] = scope_report(GM_TOKEN_SCOPE, scope, claims)
+        else:
             if upgrade_vin not in vins:
                 raise CloudError(reason="vehicle_not_authorized")
+            # Capture the reason for an incomplete grant before rejecting it.
+            # Never use the diagnostic lists or unverified claims to authorize.
+            self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE, scope, claims)
             if grant != "present":
                 self.charge_limit_priv = grant
                 raise CloudError(reason="priv_scope_unconfirmed")
@@ -372,7 +386,7 @@ class GMAuth:
         return token
 
     @staticmethod
-    def _parse_mobile_token(result: dict[str, Any]) -> tuple[str, float, list[str]]:
+    def _parse_mobile_token(result: dict[str, Any]) -> tuple[str, float, list[str], dict]:
         """Validate the mobile response before changing session state."""
         token = result.get("access_token")
         try:
@@ -391,11 +405,10 @@ class GMAuth:
         # GM occasionally issues a bearer without vehicle authorization, which
         # makes discovery fail with 5xx/404. Never cache it; retry later.
         try:
-            vehicles = jwt.decode(token, options={"verify_signature": False}).get(
-                "vehs"
-            )
+            claims = jwt.decode(token, options={"verify_signature": False})
+            vehicles = claims.get("vehs")
         except jwt.PyJWTError:
-            vehicles = None
+            raise CloudError(stage="gm_token_exchange", reason="missing_vehicles") from None
         vins = (
             [
                 item["vin"].upper()
@@ -411,7 +424,7 @@ class GMAuth:
             raise CloudError(stage="gm_token_exchange", reason="missing_vehicles")
         # This is a service bearer received directly from GM over TLS. Its VIN
         # list only selects what to request; GM authorizes every request itself.
-        return token, lifetime, list(dict.fromkeys(vins))
+        return token, lifetime, list(dict.fromkeys(vins)), claims
 
     async def charge_limit_token(self, current: str, vin: str) -> str:
         """Upgrade only for an eligible target. Ordinary renewal requests the base scopes."""
@@ -439,8 +452,9 @@ class GMAuth:
                 raise
 
     async def _charge_limit_exchange(self, vin: str) -> str:
+        self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE)
         try:
-            result = await self._request_mobile_token(f"{GM_TOKEN_SCOPE} priv")
+            result = await self._request_mobile_token(UPGRADE_SCOPE)
             return self._install_mobile_token(result, upgrade_vin=vin)
         except CloudError as error:
             error.stage = "charge_limit_auth"
@@ -487,5 +501,6 @@ class GMAuth:
             self.mobile_generation += 1
             self.refresh_token = self._ms_token = self._gm_token = ""
             self._gm_priv_scope = "unknown"
+            self._scope_reports.clear()
             self.save = None
             await delete()

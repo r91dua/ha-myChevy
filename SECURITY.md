@@ -30,6 +30,8 @@ An eligible charge-limit change can request broader GM account access. This appl
 
 The GM command catalog exposes fixed labels for the current mobile scope (`gm_priv_scope`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
 
+In 0.5.26, `gm_scope_diagnostics` exposes only the five recognized scope names for the ordinary and privileged exchanges. It filters the response and the unverified JWT `scope` and `scp` claims independently. Only the filtered comparison stays in memory. Recorder and history may retain the sensor attributes. The comparison contains no raw tokens, unknown scope strings, vehicle identifiers or other claims. For troubleshooting, share just this attribute.
+
 ## GM One EV sessions
 
 Only the GM One HTTPS origin can supply EV session updates. The integration keeps these tokens in memory and excludes them from response metadata representations, HA sensor attributes and stored snapshots. Local JWT expiry parsing only determines when to discard a cached session. It never grants access. The command catalog shows a fixed permission status, session source, expiry method and change flag. The EV session labels clear on reload. The selected VIN is matched before discarding permission record identifiers.
