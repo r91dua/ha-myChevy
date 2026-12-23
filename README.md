@@ -161,19 +161,24 @@ While **Push connection** is connected, HA makes no command status requests. If 
 
 **Charge limit** uses GM One `performSetChargingSettings` again. There is no v3 charge-limit write or second attempt. The test Equinox returned HTTP 403 with both previous implementations. The updated session handling has passed offline tests. A live fix remains unconfirmed.
 
-After updating and restarting HA, press **Read vehicle data** once. Check **Diagnostic → GM command catalog**. Payload capture can stay off.
+**New in 0.5.19.** Only an eligible **Charge limit** change, including one from an automation, can trigger a request for GM's broader `priv` scope. There is no switch. Sign-in, vehicle reads, push, Charge now and other controls keep their existing scope requests. Review any automations that set the charge limit before updating.
+
+After updating and restarting HA, press **Read vehicle data** once. Check **Diagnostic → GM command catalog**. This read checks eligibility and the ordinary session. Payload capture can stay off.
 
 | Attribute | Meaning |
 | --- | --- |
 | `charge_limit_route` | `performSetChargingSettings` when the target is available. An empty value means HA has no eligible route. |
 | `gm_priv_scope` | `present` if GM listed the exact `priv` scope in the mobile token exchange, `absent` if a readable list omitted it, or `unknown` if no usable list is available. |
+| `charge_limit_priv` | Last charge-limit authorization check since setup. `not_requested` before a check, `existing` for a grant already on the ordinary token, `present` for a separate grant, `absent` or `unknown` for an unconfirmed scope, `denied` for a refused exchange, or `failed` for another authorization error. |
 | `ev_default_chrg` | `enabled`, `disabled` or `unknown` for the selected vehicle. An explicit denial blocks a target change. Missing data leaves the normal GM One eligibility checks in place. |
 | `ev_session_source` | `header` when GM supplied a session header, `body` for a login-body token, or `invalid_header` if HA discarded an unusable update. |
 | `ev_session_expiry` | `jwt` uses the token's expiry with a 30-second margin. `fallback` uses 30 minutes when no expiry is available. |
 | `ev_session_expiry_format` | On a recognized JWT expiry, shows `seconds`, `milliseconds`, `seconds_string` or `milliseconds_string`. The label describes the last accepted expiry without exposing the token or its timestamp. |
 | `ev_session_rotated` | True if the session header differed from the login body or a later response changed the token during this session. |
 
-In 0.5.18, `gm_priv_scope` describes the mobile token at the last catalog update. It can be `unknown` after a restart until a normal token exchange completes. This label cannot establish permission to change a particular vehicle's charge limit or explain a 403 on its own. You can check it with **Read vehicle data** alone.
+`gm_priv_scope` describes the ordinary mobile token at the last catalog update. It can be `unknown` after a restart. Seeing `gm_priv_scope: absent` together with `charge_limit_priv: present` is expected when GM grants a separate token for one command.
+
+For an eligible target change, HA reuses an existing grant or asks GM once for a separate token. HA stops before sending the target if GM fails to confirm the scope or vehicle. A separate grant uses its own temporary EV session. GM can still refuse the write. **Last remote command** distinguishes requesting authorization from submitting the EV command. HA does not collect a PIN or reproduce the app's regional verification flow.
 
 The `ev_session_*` fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
 

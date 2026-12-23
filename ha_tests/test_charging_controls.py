@@ -1,13 +1,13 @@
 """Offline checks of the charging catalog, fixed endpoints and one-shot submission."""
 
 from secrets import token_bytes
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import jwt
 import pytest
 
 from custom_components.chevy_on_demand.ev_session import EVSession, error_detail
+from custom_components.chevy_on_demand.gm_auth import GMAuth
 from custom_components.chevy_on_demand.http import GM_HOST, CloudError, ResponseMetadata
 from custom_components.chevy_on_demand.snapshot import Snapshot
 from custom_components.chevy_on_demand.vehicle import (
@@ -32,10 +32,12 @@ def catalog(name, path, **flags):
 
 
 def client():
-    return VehicleClient(SimpleNamespace(
-        access_token=AsyncMock(return_value="fixture"), device_id="test-device",
-        authorized_vins=[VIN], session=object(),
-    ))
+    auth = GMAuth(object(), "test-device")
+    auth._gm_token = "fixture"
+    auth._gm_expires = float("inf")
+    auth._gm_priv_scope = "present"
+    auth.authorized_vins = [VIN]
+    return VehicleClient(auth)
 
 
 @pytest.mark.parametrize("level", [80, 90, 100])

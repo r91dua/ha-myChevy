@@ -51,6 +51,15 @@ def _priv_scope_label(scope: object) -> str:
     return "present" if "priv" in scope.split() else "absent"
 
 
+@dataclass(frozen=True, repr=False)
+class ChargeLimitToken:
+    """A separate grant must never share a cached GM One session."""
+
+    token: str
+    expires: float
+    separate_session: bool
+
+
 @dataclass
 class BrowserAttempt:
     """In-memory PKCE challenge bound to one Home Assistant flow."""
@@ -128,6 +137,7 @@ class GMAuth:
         self._gm_token = ""
         self._gm_expires = 0.0
         self._gm_priv_scope = "unknown"
+        self.charge_limit_priv = "not_requested"
         self.authorized_vins: list[str] = []
         self._ms_token = ""
         self._ms_expires = 0.0
@@ -272,32 +282,30 @@ class GMAuth:
                 if reauth_required:
                     self._revoked = True
 
+    def _check_session(self) -> float:
+        """Use the same revocation and cooldown rules for both exchanges."""
+        if self._revoked:
+            raise AuthError
+        now = time.monotonic()
+        if now < self._blocked_until:
+            raise CloudError(
+                retry_after=self._blocked_until - now,
+                stage="token_cooldown",
+                reason="cooldown",
+            )
+        return now
+
     async def access_token(self) -> str:
         """Coalesce concurrent renewals and persist rotations before reuse."""
         async with self._lock:
-            if self._revoked:
-                raise AuthError
-            now = time.monotonic()
-            if now < self._blocked_until:
-                raise CloudError(
-                    retry_after=self._blocked_until - now,
-                    stage="token_cooldown",
-                    reason="cooldown",
-                )
+            now = self._check_session()
             try:
                 await self._persist()
                 if now + 60 < self._gm_expires:
                     return self._gm_token
                 # A failed renewal must not leave the previous grant on display.
                 self._gm_priv_scope = "unknown"
-                if time.time() + 60 >= self._ms_expires:
-                    if not self.refresh_token:
-                        raise AuthError
-                    result = await self._post_ms(
-                        grant_type="refresh_token",
-                        refresh_token=self.refresh_token,
-                    )
-                    await self._accept(result)
+                await self._ensure_account_token()
                 return await self._exchange()
             except AuthError:
                 self._revoked = True
@@ -309,27 +317,51 @@ class GMAuth:
                 self._blocked_until = now + 30
                 raise CloudError from None
 
+    async def _ensure_account_token(self) -> None:
+        """Refresh the verified account session under the token lock."""
+        if time.time() + 60 >= self._ms_expires:
+            if not self.refresh_token:
+                raise AuthError
+            result = await self._post_ms(
+                grant_type="refresh_token",
+                refresh_token=self.refresh_token,
+            )
+            await self._accept(result)
+
+    async def _request_mobile_token(self, scope: str) -> dict[str, Any]:
+        return await request_json(
+            self.session,
+            "POST",
+            GM_TOKEN_ENDPOINT,
+            GM_HOST,
+            headers={"Accept": "application/json"},
+            data={
+                "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                "subject_token": self._ms_token,
+                "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "scope": scope,
+                "device_id": self.device_id,
+            },
+        )
+
     async def _exchange(self) -> str:
         try:
-            result = await request_json(
-                self.session,
-                "POST",
-                GM_TOKEN_ENDPOINT,
-                GM_HOST,
-                headers={"Accept": "application/json"},
-                data={
-                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-                    "subject_token": self._ms_token,
-                    "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
-                    "scope": GM_TOKEN_SCOPE,
-                    "device_id": self.device_id,
-                },
-            )
+            result = await self._request_mobile_token(GM_TOKEN_SCOPE)
         except CloudError as error:
             error.stage = "gm_token_exchange"
             if error.invalid_grant or error.status in (401, 403):
                 raise AuthError from None
             raise
+        token, lifetime, vins = self._parse_mobile_token(result)
+        self.authorized_vins = vins
+        self._gm_token = token
+        self._gm_expires = time.monotonic() + lifetime
+        self._gm_priv_scope = _priv_scope_label(result.get("scope"))
+        return token
+
+    @staticmethod
+    def _parse_mobile_token(result: dict[str, Any]) -> tuple[str, float, list[str]]:
+        """Validate both exchange responses without installing a command token."""
         token = result.get("access_token")
         try:
             lifetime = float(result["expires_in"])
@@ -367,11 +399,52 @@ class GMAuth:
             raise CloudError(stage="gm_token_exchange", reason="missing_vehicles")
         # This is a service bearer received directly from GM over TLS. Its VIN
         # list only selects what to request; GM authorizes every request itself.
-        self.authorized_vins = list(dict.fromkeys(vins))
-        self._gm_token = token
-        self._gm_expires = time.monotonic() + lifetime
-        self._gm_priv_scope = _priv_scope_label(result.get("scope"))
-        return token
+        return token, lifetime, list(dict.fromkeys(vins))
+
+    async def charge_limit_token(self, current: str, vin: str) -> ChargeLimitToken:
+        """Authorize one eligible target change. Never replace the general bearer."""
+        async with self._lock:
+            self.charge_limit_priv = "failed"
+            now = self._check_session()
+            if current != self._gm_token or vin not in self.authorized_vins or now >= self._gm_expires:
+                raise CloudError(reason="vehicle_not_authorized")
+            if self._gm_priv_scope == "present":
+                self.charge_limit_priv = "existing"
+                return ChargeLimitToken(current, self._gm_expires, separate_session=False)
+
+            try:
+                await self._persist()
+                await self._ensure_account_token()
+                return await self._charge_limit_exchange(vin)
+            except AuthError:
+                self._revoked = True
+                raise
+            except CloudError as error:
+                # A refused optional scope leaves the standard session intact.
+                if error.retry_after or error.status == 429:
+                    delay = max(error.retry_after, 60 if error.status == 429 else 0)
+                    self._blocked_until = time.monotonic() + delay
+                raise
+
+    async def _charge_limit_exchange(self, vin: str) -> ChargeLimitToken:
+        try:
+            result = await self._request_mobile_token(f"{GM_TOKEN_SCOPE} priv")
+            token, lifetime, vins = self._parse_mobile_token(result)
+        except CloudError as error:
+            error.stage = "charge_limit_auth"
+            if error.invalid_grant:
+                raise AuthError from None
+            if error.status in (401, 403) or error.oauth_error == "invalid_scope":
+                self.charge_limit_priv = "denied"
+            raise
+
+        if vin not in vins:
+            raise CloudError(reason="vehicle_not_authorized", stage="charge_limit_auth")
+        grant = _priv_scope_label(result.get("scope"))
+        self.charge_limit_priv = grant
+        if grant != "present":
+            raise CloudError(reason="priv_scope_unconfirmed")
+        return ChargeLimitToken(token, time.monotonic() + lifetime, separate_session=True)
 
     async def notification_identity(self, bearer: str) -> tuple[str, str]:
         """Use only the current account and the GM bearer issued for this session."""

@@ -387,6 +387,15 @@ async def test_manual_refresh_status_reports_running_and_errors(hass: HomeAssist
         assert entry.runtime_data.update_interval is None
 
 
+def install_mobile_grant(auth: GMAuth, scope="present"):
+    """Model a current mobile grant in transport tests that skip login."""
+    auth._gm_token = "fixture-mobile-token"
+    auth._gm_expires = monotonic() + 3600
+    auth._gm_priv_scope = scope
+    auth.authorized_vins = [TEST_VIN]
+    auth._ms_expires = time() + 3600
+
+
 @pytest.mark.parametrize(("problem", "expected"), [
     ("transport", "EV session connection failed or timed out"),
     ("header", "EV session token header was empty, ambiguous or invalid"),
@@ -417,7 +426,6 @@ async def test_session_failure_on_read_and_limit_stops_before_write(
 
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
-        patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture")),
         patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
         patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport({Command.SET_LIMIT: "eligible"}))),
         patch("custom_components.chevy_on_demand.vehicle.request_json", side_effect=respond) as request,
@@ -425,7 +433,7 @@ async def test_session_failure_on_read_and_limit_stops_before_write(
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         coordinator = entry.runtime_data
-        coordinator.client.auth.authorized_vins = [TEST_VIN]
+        install_mobile_grant(coordinator.client.auth)
         coordinator.async_set_updated_data(Snapshot(
             metrics=Metrics.from_record({"soc": 73, "tcl": 80}), fetched_at={"charging": DIAGNOSTIC_TIME},
         ))
@@ -446,6 +454,15 @@ async def test_session_failure_on_read_and_limit_stops_before_write(
         assert "private fixture" not in repr(coordinator.data.as_cache())
 
 
+def mobile_exchange(scope, vin=TEST_VIN):
+    # The token itself always mentions priv. Only the response scope should count.
+    token = jwt.encode({"vehs": [{"vin": vin}], "scope": "priv"}, token_bytes(32), algorithm="HS256")
+    response = {"access_token": token, "expires_in": 3600}
+    if scope is not None:
+        response["scope"] = scope
+    return response
+
+
 async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
@@ -454,20 +471,12 @@ async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAss
     entry.add_to_hass(hass)
     store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
 
-    def exchange(scope):
-        # The token itself always mentions priv. Only the response scope should count.
-        token = jwt.encode({"vehs": [{"vin": TEST_VIN}], "scope": "priv"}, token_bytes(32), algorithm="HS256")
-        response = {"access_token": token, "expires_in": 3600}
-        if scope is not None:
-            response["scope"] = scope
-        return response
-
-    first = exchange("fixture-private-scope priv")
-    second = exchange("fixture-private-scope")
+    first = mobile_exchange("fixture-private-scope priv")
+    second = mobile_exchange("fixture-private-scope")
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
         patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json",
-              side_effect=[first, second, exchange(None), first, CloudError(503)]) as request,
+              side_effect=[first, second, mobile_exchange(None), first, CloudError(503)]) as request,
         patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
         patch.object(VehicleClient, "metrics", AsyncMock(return_value=Metrics.from_record({"soc": 73}))),
         patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport())),
@@ -483,6 +492,7 @@ async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAss
         def check_catalog(expected):
             attrs = hass.states.get(catalog_id).attributes
             assert attrs["gm_priv_scope"] == expected
+            assert attrs["charge_limit_priv"] == "not_requested"
             assert "fixture-private-scope" not in repr(attrs)
             assert first["access_token"] not in repr(attrs)
             assert "gm_priv_scope" not in repr(coordinator.data.as_cache())
@@ -516,6 +526,124 @@ async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAss
         await hass.async_block_till_done()
         check_catalog("unknown")
         assert request.await_count == 5
+
+
+@pytest.mark.parametrize(("result", "label"), [
+    (mobile_exchange("onstar priv"), "present"),
+    (mobile_exchange("onstar privileged"), "absent"),
+    (mobile_exchange(None), "unknown"),
+    (mobile_exchange("priv", "1GC00000000009999"), "failed"),
+    (CloudError(403), "denied"),
+    (CloudError(400, oauth_error="invalid_scope"), "denied"),
+    (CloudError(503), "failed"),
+], ids=["granted", "omitted", "missing", "foreign", "forbidden", "invalid-scope", "outage"])
+async def test_charge_limit_grant_is_isolated_in_ha(hass, result, label):
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
+    )
+    entry.add_to_hass(hass)
+    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+    support = ControlSupport({Command.SET_LIMIT: "eligible"})
+    regular = EVSession("read-session", "fixture-car", monotonic() + 600, "read-sid", "globalb")
+
+    async def respond(_session, method, url, _host, **kwargs):
+        assert method == "POST" and label == "present"
+        if url.endswith("/initSession"):
+            assert kwargs["data"]["token"] == result["access_token"]
+            return {"results": [{"loginResponse": {"token": "write-session"},
+                                 "getVehicleChargingMetricsResponse": {"vehicleId": "fixture-car"}}]}
+        assert url.endswith("/performSetChargingSettings")
+        assert kwargs["headers"] == {"x-gm-mobiletoken": result["access_token"], "x-gm-token": "write-session"}
+        assert kwargs["data"]["tcl"] == "85"
+        return {"success": True, "ref": kwargs["data"]["clientRequestId"]}
+
+    with (
+        patch("custom_components.chevy_on_demand.token_store", return_value=store),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=support)),
+        patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json", side_effect=[result]) as exchange,
+        patch("custom_components.chevy_on_demand.vehicle.request_json", side_effect=respond) as request,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        owner = entry.runtime_data
+        auth = owner.client.auth
+        install_mobile_grant(auth, "absent")
+        owner.client._store_session(TEST_VIN, regular)
+        owner.async_set_updated_data(Snapshot(capability=support))
+        if label == "present":
+            await owner.async_send(Command.SET_LIMIT, 85)
+            assert request.await_count == 2
+        else:
+            with pytest.raises(HomeAssistantError):
+                await owner.async_send(Command.SET_LIMIT, 85)
+            request.assert_not_awaited()
+        exchange.assert_awaited_once()
+        assert exchange.await_args.kwargs["data"]["scope"] == "onstar gmoc user msso priv"
+        assert await auth.access_token() == "fixture-mobile-token"
+        assert owner.client._ev_sessions[TEST_VIN] is regular
+        catalog = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
+        attrs = hass.states.get(catalog).attributes
+        assert attrs["charge_limit_priv"] == label and attrs["gm_priv_scope"] == "absent"
+        assert "charge_limit_priv" not in repr(owner.data.as_cache())
+        if isinstance(result, dict):
+            assert result["access_token"] not in repr((attrs, owner.data.as_cache(), vars(auth)))
+        await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("failure", [CloudError(429, retry_after=90), CloudError(400, oauth_error="invalid_grant")])
+async def test_charge_limit_exchange_honors_throttling_and_revocation(failure):
+    auth = GMAuth(object(), "fixture")
+    install_mobile_grant(auth, "unknown")
+    expected = AuthError if failure.invalid_grant else CloudError
+    with patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json", side_effect=failure) as exchange:
+        with pytest.raises(expected):
+            await auth.charge_limit_token(auth._gm_token, TEST_VIN)
+        with pytest.raises(expected):
+            await auth.access_token()
+        exchange.assert_awaited_once()
+
+
+@pytest.mark.parametrize("command", [Command.SET_LIMIT, Command.CHARGE_NOW, Command.STOP_CHARGING, Command.LOCK])
+async def test_no_priv_exchange_for_blocked_target_or_other_commands(command):
+    auth = GMAuth(object(), "fixture")
+    install_mobile_grant(auth, "absent")
+    client = VehicleClient(auth)
+    client._store_session(TEST_VIN, EVSession("ev", "car", monotonic() + 600, "sid", "globalb"))
+    status = "requires additional authorization" if command == Command.SET_LIMIT else "eligible"
+    with (
+        patch.object(client, "capabilities", AsyncMock(return_value=ControlSupport({command: status}))),
+        patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json") as exchange,
+        patch("custom_components.chevy_on_demand.vehicle.request_json", return_value={}) as request,
+    ):
+        if command == Command.SET_LIMIT:
+            with pytest.raises(CloudError, match="GM response unavailable"):
+                await client.send(TEST_VIN, command, 80)
+            request.assert_not_awaited()
+        else:
+            await client.send(TEST_VIN, command)
+            request.assert_awaited_once()
+        exchange.assert_not_awaited()
+        assert auth.charge_limit_priv == "not_requested"
+
+
+async def test_expired_separate_grant_stops_before_target_write():
+    auth = GMAuth(object(), "fixture")
+    install_mobile_grant(auth, "unknown")
+    client = VehicleClient(auth)
+    support = ControlSupport({Command.SET_LIMIT: "eligible"})
+    session = EVSession("temporary", "car", monotonic() + 600, "sid", "globalb")
+    with (
+        patch.object(client, "capabilities", AsyncMock(return_value=support)),
+        patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json", return_value=mobile_exchange("priv")),
+        patch.object(client, "_open_ev_session", return_value=session),
+        patch("custom_components.chevy_on_demand.vehicle.monotonic", return_value=monotonic() + 3601),
+        patch("custom_components.chevy_on_demand.vehicle.request_json") as request,
+        pytest.raises(CloudError) as exc,
+    ):
+        await client.send(TEST_VIN, Command.SET_LIMIT, 85)
+    assert exc.value.reason == "priv_scope_expired"
+    request.assert_not_awaited()
 
 
 async def test_millisecond_string_session_refreshes_cached_charging_in_ha(hass: HomeAssistant) -> None:
@@ -781,10 +909,8 @@ async def test_catalog_prefers_v3_and_does_not_resubmit_on_rejection() -> None:
     (Command.STOP_CHARGING, None, "performStopCharging"),
 ])
 async def test_ev_controls_discard_a_refused_session_without_resending(command: Command, level: int | None, action: str) -> None:
-    auth = SimpleNamespace(
-        access_token=AsyncMock(return_value="fixture-mobile-token"), device_id="fixture-device",
-        authorized_vins=[TEST_VIN], session=object(),
-    )
+    auth = GMAuth(object(), "fixture-device")
+    install_mobile_grant(auth)
     client = VehicleClient(auth)
     response = AsyncMock(side_effect=[
         {"results": [{"loginResponse": {"token": "fixture-ev"}, "getVehicleChargingMetricsResponse": {"vehicleId": "fixture-car"}}]},
@@ -865,12 +991,11 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
 
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
-        patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture-mobile-token")),
     ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         coordinator = entry.runtime_data
-        coordinator.client.auth.authorized_vins = [TEST_VIN]
+        install_mobile_grant(coordinator.client.auth)
         coordinator.async_set_updated_data(Snapshot(capability=command_support(details)))
         await hass.async_block_till_done()
         registry = er.async_get(hass)
@@ -891,6 +1016,7 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
         assert hass.states.get(status_id).state == f"Set charge limit: {expected}"
         assert requests == [("GET", "details"), ("POST", "initSession"), ("POST", route)]
         attributes = hass.states.get(catalog_id).attributes
+        assert attributes["charge_limit_priv"] == "existing"
         assert attributes["ev_session_source"] == "header"
         assert attributes["ev_session_rotated"] is True
         assert attributes["ev_session_expiry"] == "fallback"

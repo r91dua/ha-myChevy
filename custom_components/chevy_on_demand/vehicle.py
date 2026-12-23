@@ -521,6 +521,12 @@ class VehicleClient:
         # Generate once per session. Reads and writes must share the same context.
         self._ev_sessions.pop(vin, None)
         self._ev_diagnostics.pop(vin, None)
+        session = await self._open_ev_session(mobile_token, vin)
+        self._store_session(vin, session)
+        return session
+
+    async def _open_ev_session(self, mobile_token: str, vin: str) -> EVSession:
+        """Open GM One without sharing the session with other operations."""
         sid = correlation_id()
         metadata = ResponseMetadata()
         response = await request_json(
@@ -532,9 +538,7 @@ class VehicleClient:
             data={"token": mobile_token, "vehicleVIN": vin},
             stage="ev_session", response_metadata=metadata,
         )
-        session = EVSession.from_response(response, vin, sid, metadata.ev_token)
-        self._store_session(vin, session)
-        return session
+        return EVSession.from_response(response, vin, sid, metadata.ev_token)
 
     async def metrics(self, vin: str, *, refresh: bool = False, request_id: str | None = None) -> Metrics:
         mobile_token = await self._vehicle_token(vin)
@@ -607,7 +611,15 @@ class VehicleClient:
         command_url = _command_url(command, vin, legacy=legacy)
         uses_ev_session = command in EV_COMMAND_ACTIONS
         if uses_ev_session:
-            session = await self._ev_session(token, vin)
+            grant = await self.auth.charge_limit_token(token, vin) if command == Command.SET_LIMIT else None
+            if grant and grant.separate_session:
+                # A one-command grant and its EV session stay local to this call.
+                token = grant.token
+                session = await self._open_ev_session(token, vin)
+            else:
+                session = await self._ev_session(token, vin)
+            if grant and monotonic() >= grant.expires:
+                raise CloudError(reason="priv_scope_expired")
             vehicle_id = session.vehicle_id
             body = {"vehicleId": vehicle_id, "clientRequestId": str(uuid4())}
             if command == Command.SET_LIMIT:
@@ -630,7 +642,7 @@ class VehicleClient:
                     timeout_seconds=240 if command == Command.SET_LIMIT else 20,
                 )
             except CloudError as err:
-                if err.status in (401, 403):
+                if err.status in (401, 403) and self._ev_sessions.get(vin) is session:
                     self._ev_sessions.pop(vin, None)
                 raise
             receipt = _ev_receipt(response, body["clientRequestId"], vin, vehicle_id)

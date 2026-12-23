@@ -60,6 +60,14 @@ The test Equinox reported an unrecognized expiry format on 0.5.16. This pinpoint
 
 Use positive seconds below 10 billion and 13-digit milliseconds. Reject ambiguous magnitudes, non-finite values, booleans and malformed strings. Only a missing claim or opaque token uses the existing 30-minute fallback. Convert to seconds before applying the 30-second margin and scheduling expiry on the monotonic clock. Keep the next-operation renewal behavior and avoid replaying requests.
 
+## Request privileged access only for an eligible charge-limit change in 0.5.19
+
+The test vehicle's ordinary 0.5.18 exchange omitted `priv`. The app checks a mobile grant and has a regional PIN policy that HA does not receive. A missing grant is one possible explanation for the 403. The change is an experiment with offline coverage. It does not establish that GM will grant this scope or accept the target.
+
+Use a submitted target as HA's trigger. Recheck live eligibility, route and vehicle restrictions before requesting broader access. Never trigger it on sign-in, renewal, discovery, telemetry, a 403 or another command. Honor any additional authorization requirement. No PIN collection or change to the browser scopes.
+
+Reuse an exact grant on the current token or request a separate mobile token once under the account lock. Require a usable token for the selected VIN and an exact `priv` entry in GM's response before proceeding. Keep any separate bearer and GM One session local to this operation. Discard them even after a denial. Never resubmit the target. The normal token and session stay independent. Catalog labels describe outcomes and cannot enable controls.
+
 ## Report the GM mobile token scope in 0.5.18
 
 On the test Equinox, 0.5.17 restored charging reads using a millisecond expiry. GM still rejected the charge-limit submission with HTTP 403. The Android EV connection flow checks for `priv` in the mobile session. The denial does not identify which check failed.

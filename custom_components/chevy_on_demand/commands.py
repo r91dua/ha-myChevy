@@ -34,6 +34,7 @@ _STAGE_LABELS = {
     "command_eligibility": "Checking eligibility",
     "ev_command": "Submitting the EV command",
     "vehicle_command": "Submitting the command",
+    "charge_limit_auth": "Requesting charge-limit authorization",
     "gm_token_exchange": "Opening the GM vehicle session",
     "microsoft_token": "Refreshing the GM account session",
 }
@@ -144,6 +145,10 @@ class CommandManager:
             return error_detail(err)
         support = self.coordinator.data.capability
         match err.reason:
+            case "priv_scope_expired":
+                return "Charge limit not sent because the GM authorization expired"
+            case "priv_scope_unconfirmed":
+                return "Charge limit not sent because GM did not confirm the requested priv scope"
             case "unexpected_command_response":
                 return "GM reply did not match the charging request"
             case "command_response_error" if command in CHARGING_CONTROLS:

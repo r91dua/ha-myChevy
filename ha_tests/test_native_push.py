@@ -829,8 +829,11 @@ async def test_matching_push_completes_ev_refresh_when_http_times_out(hass):
 
 
 async def test_vehicle_control_receipt_uses_sent_reference_and_no_status_request():
-    auth = SimpleNamespace(access_token=AsyncMock(return_value="fixture"), device_id="test-device",
-                           session=object(), authorized_vins=[VIN])
+    auth = GMAuth(object(), "test-device")
+    auth._gm_token = "fixture"
+    auth._gm_expires = float("inf")
+    auth._gm_priv_scope = "present"
+    auth.authorized_vins = [VIN]
     client = VehicleClient(auth)
     with (
         patch.object(client, "capabilities", AsyncMock(return_value=ControlSupport({Command.SET_LIMIT: "eligible"}))),

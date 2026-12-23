@@ -7,7 +7,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Responsibility | Where to look |
 | --- | --- |
 | Browser sign-in, vehicle selection, options and reauthentication | `config_flow.py` and `gm_auth/` |
-| Mobile token scope diagnostic | `GMAuth._exchange` reduces the response scope to a label. The command catalog in `sensor.py` reads `GMAuth.gm_priv_scope` independently of the vehicle snapshot and EV session. |
+| Mobile scopes and charge-limit authorization | `GMAuth._exchange` maintains the ordinary session. Only `VehicleClient.send` for an eligible target calls `GMAuth.charge_limit_token`. A separately granted token uses `_open_ev_session` outside the EV cache. The catalog in `sensor.py` shows the ordinary scope and last target authorization outcome separately. |
 | Config entry migration, restoring state, starting and stopping services, removal | `__init__.py` |
 | GM requests, advertised commands, allowed routes, receipts and status links | `http.py` and `vehicle.py` |
 | GM One session expiry, header updates and vehicle architecture validation | `ev_session.py`, `VehicleClient._ev_session` and `VehicleClient._accept_ev_header` |
