@@ -8,6 +8,7 @@ import re
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .ev_push import authorization_code
 from .notifications import EV_TYPES
 from .payload import captured_payload, firebase_payload
 from .storage import history_store
@@ -32,6 +33,7 @@ class Notification:
     source: str = "firebase"
     command: str | None = None
     command_status: str | None = None
+    gm_error_code: int | None = None
 
     def stored(self):
         """Exclude the optional field entirely when capture is disabled."""
@@ -48,6 +50,8 @@ class Notification:
             del row["command"]
         if self.command_status is None:
             del row["command_status"]
+        if self.gm_error_code is None:
+            del row["gm_error_code"]
         return row
 
     def public(self):
@@ -69,6 +73,8 @@ class Notification:
             row["command"] = self.command
         if self.command_status is not None:
             row["command_status"] = self.command_status
+        if self.gm_error_code is not None:
+            row["gm_error_code"] = self.gm_error_code
         return row
 
     @classmethod
@@ -81,6 +87,7 @@ class Notification:
             saved = fields.pop("payload", None)
             full_firebase = fields.pop("full_firebase", False) is True
             item = cls(**fields)
+            item.gm_error_code = authorization_code(item.gm_error_code) if item.command_status == CommandStatus.FAILED else None
             if save_payloads:
                 if item.source == "firebase" and full_firebase:
                     item.payload = firebase_payload(saved, restore=True)

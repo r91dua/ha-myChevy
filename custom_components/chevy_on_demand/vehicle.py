@@ -3,13 +3,13 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from secrets import token_hex
-from time import monotonic, time
+from time import monotonic
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 from .ev_metrics import Metrics
+from .ev_session import APP_VERSION, EVSession, correlation_id, ev_params
 from .gm_auth import GMAuth
 from .http import (
     EV_HOST,
@@ -33,8 +33,7 @@ GARAGE_URL = f"https://{GM_HOST}/API-10278/mbff/garage-assets/v1/assets"
 DETAILS_URL = f"https://{GM_HOST}/API-10276/mbff/vehicle-details/v1"
 HEALTH_URL = f"https://{GM_HOST}/api/v1/vh/vehiclehealth/v1/healthstatus"
 EV_URL = f"https://{EV_HOST}/api/gmone/v1"
-APP_VERSION = "8.23.0"
-EV_VERSION = "8.23.0.8203"
+
 
 class CommandStatus(StrEnum):
     SUBMITTED = "submitted, vehicle execution unverified"
@@ -366,12 +365,13 @@ class VehicleClient:
 
     def __init__(self, auth: GMAuth) -> None:
         self.auth = auth
-        self._ev_sessions: dict[str, tuple[str, str, float]] = {}
+        self._ev_sessions: dict[str, EVSession] = {}
+        self._ev_pid = correlation_id()
 
     def known_ev_id(self, vin: str) -> str | None:
         """Check an incoming vehicle ID without opening a session or making a request."""
         session = self._ev_sessions.get(vin)
-        return session[1] if session else None
+        return session.vehicle_id if session else None
 
     async def vehicles(self) -> list[Vehicle]:
         mobile_token = await self.auth.access_token()
@@ -459,50 +459,33 @@ class VehicleClient:
         response = await self._get_vehicle_data(vin, f"{HEALTH_URL}/{vin}")
         return vehicle_health(response)
 
-    def _ev_params(self, vin: str) -> dict[str, str]:
-        return {
-            "vehicleVin": vin,
-            "clientVersion": EV_VERSION,
-            "clientType": "bev-myowner",
-            "buildType": "r",
-            "clientLocale": "en-US",
-            "deviceId": self.auth.device_id,
-            "os": "a",
-            "ts": str(int(time() * 1000)),
-            "sid": token_hex(8).upper(),
-            "pid": token_hex(8).upper(),
-        }
+    def _ev_params(self, vin: str, sid: str) -> dict[str, str]:
+        return ev_params(vin, self.auth.device_id, sid, self._ev_pid)
 
-    async def _ev_session(self, mobile_token: str, vin: str) -> tuple[str, str]:
+    async def _ev_session(self, mobile_token: str, vin: str) -> EVSession:
         current = self._ev_sessions.get(vin)
-        if current and monotonic() < current[2]:
-            return current[0], current[1]
+        if current and monotonic() < current.expires:
+            return current
+        # Generate once per session. Reads and writes must share the same context.
+        sid = correlation_id()
         response = await request_json(
             self.auth.session,
             "POST",
             f"{EV_URL}/admin/initSession",
             EV_HOST,
-            params=self._ev_params(vin),
+            params=self._ev_params(vin, sid),
             data={"token": mobile_token, "vehicleVIN": vin},
             stage="ev_session",
         )
-        records = response.get("results")
-        item = records[0] if isinstance(records, list) and records else None
-        if not isinstance(item, dict):
-            raise CloudError(reason="invalid_ev_session")
-        login = item.get("loginResponse")
-        metrics = item.get("getVehicleChargingMetricsResponse")
-        token = login.get("token") if isinstance(login, dict) else None
-        vehicle_id = metrics.get("vehicleId") if isinstance(metrics, dict) else None
-        if not isinstance(token, str) or not token or not isinstance(vehicle_id, str) or not vehicle_id:
-            raise CloudError(stage="ev_session", reason="invalid_ev_session")
-        self._ev_sessions[vin] = token, vehicle_id, monotonic() + 1800
-        return token, vehicle_id
+        session = EVSession.from_response(response, vin, sid)
+        self._ev_sessions[vin] = session
+        return session
 
     async def metrics(self, vin: str, *, refresh: bool = False, request_id: str | None = None) -> Metrics:
         mobile_token = await self._vehicle_token(vin)
         try:
-            ev_token, vehicle_id = await self._ev_session(mobile_token, vin)
+            session = await self._ev_session(mobile_token, vin)
+            vehicle_id = session.vehicle_id
             method, action = "GET", "getVehicleChargingMetrics"
             request_options: dict[str, Any] = {}
             if refresh:
@@ -521,8 +504,8 @@ class VehicleClient:
                 method,
                 f"{EV_URL}/vehicle/{action}",
                 EV_HOST,
-                params={**self._ev_params(vin), "vehicleId": vehicle_id, "varch": "globalb"},
-                headers={"x-gm-mobiletoken": mobile_token, "x-gm-token": ev_token},
+                params={**self._ev_params(vin, session.sid), "vehicleId": vehicle_id, "varch": session.architecture},
+                headers={"x-gm-mobiletoken": mobile_token, "x-gm-token": session.token},
                 **request_options,
             )
         except CloudError as err:
@@ -562,7 +545,8 @@ class VehicleClient:
         command_url = _command_url(command, vin, legacy=legacy)
         uses_ev_session = command in EV_COMMAND_ACTIONS
         if uses_ev_session:
-            ev_token, vehicle_id = await self._ev_session(token, vin)
+            session = await self._ev_session(token, vin)
+            vehicle_id = session.vehicle_id
             body = {"vehicleId": vehicle_id, "clientRequestId": str(uuid4())}
             if command == Command.SET_LIMIT:
                 body.update(
@@ -576,8 +560,8 @@ class VehicleClient:
             try:
                 response = await request_json(
                     self.auth.session, "POST", command_url, EV_HOST,
-                    params={**self._ev_params(vin), "varch": "globalb"},
-                    headers={"x-gm-mobiletoken": token, "x-gm-token": ev_token},
+                    params={**self._ev_params(vin, session.sid), "varch": session.architecture},
+                    headers={"x-gm-mobiletoken": token, "x-gm-token": session.token},
                     data=body, allow_empty=True, stage="ev_command", read_forbidden_code=command == Command.SET_LIMIT,
                     timeout_seconds=240 if command == Command.SET_LIMIT else 20,
                 )

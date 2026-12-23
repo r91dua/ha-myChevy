@@ -43,6 +43,17 @@ class CommandReply:
     request_id: str
     status: CommandStatus
     actions: frozenset[Command] | None = None
+    error_code: int | None = None
+
+    @property
+    def description(self) -> str:
+        """Use fixed labels, never GM's free-form message or the request reference."""
+        if self.status == CommandStatus.FAILED:
+            if self.error_code == 403:
+                return "failed (GM 403 Forbidden)"
+            if self.error_code == 401:
+                return "failed (GM 401 Unauthorized)"
+        return self.status.value
 
     def matches(self, command: Command, request_id: str) -> bool:
         return self.request_id == request_id and (self.actions is None or command in self.actions)

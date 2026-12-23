@@ -157,7 +157,11 @@ To verify a response, check **Diagnostic → Notification history**. A recognize
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 
-### Testing charging controls in 0.5.12
+### Testing charging controls in 0.5.13
+
+GM rejected a charge target change on the test Equinox in 0.5.12 with HTTP 403. Version 0.5.13 aligns the EV client version, VIN field and session handling with the inspected myChevrolet Android app. These changes have passed offline tests. Whether GM accepts the write is still unknown.
+
+If the request is denied, stop and check **Last remote command**. A failed EV push can show `gm_error_code` 401 or 403 in **Notification history** even with **Save notification payloads** disabled. A response that arrives after the HTTP rejection may have no command label. A 403 gives no further reason for the denial. Avoid posting full payloads or personal identifiers.
 
 After updating and restarting HA, press **Read vehicle data** once. Restored control lists can predate this release. Open the vehicle device and check **Eligible Home Assistant controls**. If a control stays unavailable, check **GM command catalog** for `unsupported_routes` and its subset `missing_routes`. These lists contain command names only. The new EV v3 entries need a recognized URL and current eligibility.
 

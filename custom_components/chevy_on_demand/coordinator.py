@@ -390,7 +390,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             self.push.history.add(item, poll.payload)
         return poll.status
 
-    def confirm_push(self, reply: EVResponse) -> None:
+    def confirm_push(self, reply: EVResponse) -> Command | None:
         """Only an exact, live reference can resolve a request. Never infer physical state."""
         if not reply.ref:
             return
@@ -403,4 +403,4 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 self.async_update_listeners()
             return
         status = CommandStatus.COMPLETED if reply.success else CommandStatus.FAILED
-        self.commands.confirm(CommandReply(reply.ref, status))
+        return self.commands.confirm(CommandReply(reply.ref, status, error_code=reply.error_code))

@@ -142,6 +142,8 @@ class CommandManager:
         """Only explicit eligibility or route changes should disable controls."""
         support = self.coordinator.data.capability
         match err.reason:
+            case "unexpected_vehicle" if err.stage == "ev_session":
+                return "GM EV session did not match the selected vehicle"
             case "unexpected_command_response":
                 return "GM reply did not match the charging request"
             case "command_response_error" if command in CHARGING_CONTROLS:
@@ -178,9 +180,12 @@ class CommandManager:
                 self._track(command, receipt, deadline, poll_until)
                 return
             status = reply.status
-        self._publish(command, status)
+            description = reply.description
+        else:
+            description = status.value
+        self._publish(command, description)
         if status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
-            raise HomeAssistantError(f"Command {status}.")
+            raise HomeAssistantError(f"Command {description}.")
 
     def _track(self, command: Command, receipt: CommandReceipt, deadline: float, poll_until: float) -> None:
         # A reference is enough for a future push. Only the trusted URL in a
@@ -218,7 +223,7 @@ class CommandManager:
             self.cancel()
         else:
             self._stop_tracking()
-        self._publish(pending.command, reply.status)
+        self._publish(pending.command, reply.description)
         return pending.command
 
     async def _monitor(self, pending: PendingCommand, receipt: CommandReceipt, poll_until: float) -> None:

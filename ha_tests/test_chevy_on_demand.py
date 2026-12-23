@@ -25,6 +25,7 @@ from custom_components.chevy_on_demand import (
     MANUAL_REFRESH_STATUS, Snapshot, async_migrate_entry, snapshot_store,
 )
 from custom_components.chevy_on_demand.gm_auth import GMAuth
+from custom_components.chevy_on_demand.ev_session import EVSession
 from custom_components.chevy_on_demand.http import GM_HOST, AuthError, CloudError, ResponseMetadata, request_json
 from custom_components.chevy_on_demand.storage import account_key
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
@@ -710,7 +711,7 @@ async def test_command_eligibility_renews_rejected_token_before_sending(renewed_
     auth._ms_expires = time() + 3600
     auth.authorized_vins = [TEST_VIN]
     client = VehicleClient(auth)
-    client._ev_sessions[TEST_VIN] = ("old-ev-token", "fixture-car", monotonic() + 300)
+    client._ev_sessions[TEST_VIN] = EVSession("old-ev-token", "fixture-car", monotonic() + 300, "test-sid", "globalb")
     eligibility = {"vin": TEST_VIN, "commands": {"vehicleCommands": [{"name": "lockDoor", "isEligible": True}]}}
 
     async def exchange():

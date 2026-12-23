@@ -24,6 +24,12 @@ Charge now uses `chargeOverrideRequest.mode` set to `CHARGE_NOW` on a recognized
 
 EV controls can accept a matching push for 240 seconds from submission. This extends only passive tracking beyond the original 90-second GET budget. A fresh target or charging state can establish what the vehicle reported independently of the request result. Keep the requested value and comparison in memory, use only newly supplied timestamped fields, and clear on replacement or unload. Avoid an extra vehicle query or an optimistic sensor update. All new writes and response formats have fixture coverage only.
 
+## EV session compatibility in 0.5.13
+
+On the test Equinox, the official app could change the target while 0.5.12 returned HTTP 403 and a failed EV push. Neither response identified the reason. Static inspection of myChevrolet 8.24.0 build 8209 showed a version derived from both values, the query key `vehicleVIN`, a session-scoped `sid`, and a longer-lived `pid`. HA generates independent random labels for the EV session and vehicle client. The selected vehicle ID links the request to the architecture in the login response. Use `unknown` when metadata is absent and reject ambiguous or conflicting identities. No second target endpoint is attempted.
+
+Match push outcomes by live reference. Record only recognized authorization codes in the summary when a denial arrives after an HTTP failure. Never associate an uncorrelated message with the last control based on timing. An official app change may produce no HA notification. This observation does not establish GM's delivery rules.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

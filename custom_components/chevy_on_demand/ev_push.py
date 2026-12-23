@@ -13,6 +13,14 @@ class EVResponse:
     ref: str | None
     success: bool
     fields: dict | None
+    error_code: int | None = None
+
+
+def authorization_code(value: object) -> int | None:
+    """Only these two known GM codes are safe outside opt-in payload capture."""
+    if type(value) in (str, int) and value in (401, 403, "401", "403"):
+        return int(value)
+    return None
 
 
 def ev_response(payload: dict, vin: str, vehicle_id: str | None, now: datetime) -> EVResponse | None:
@@ -32,9 +40,10 @@ def ev_response(payload: dict, vin: str, vehicle_id: str | None, now: datetime) 
     if not isinstance(ref, str) or not ref.strip() or len(ref) > 128:
         ref = None
     success = content["success"]
+    error_code = authorization_code(content.get("error")) if not success else None
     results = content.get("results")
     if results is None or results == []:
-        return EVResponse(ref, success, None)
+        return EVResponse(ref, success, None, error_code)
     if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
         return None
     record = results[0]
@@ -44,7 +53,7 @@ def ev_response(payload: dict, vin: str, vehicle_id: str | None, now: datetime) 
     ):
         return None
     if not success or not isinstance(identifier, str) or not identifier.strip():
-        return EVResponse(ref, success, None)
+        return EVResponse(ref, success, None, error_code)
     return EVResponse(ref, success, _measurements(record, now))
 
 

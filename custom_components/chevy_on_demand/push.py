@@ -6,6 +6,7 @@ import logging
 import re
 from collections import deque
 from contextlib import suppress
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -15,7 +16,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from .command_push import CommandReply, subscription_reply
-from .ev_push import ev_response
+from .ev_push import EVResponse, ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
 from .notification_history import Notification, NotificationHistory
@@ -24,6 +25,7 @@ from .payload import CONF_SAVE_PAYLOADS
 from .push_api import Notifications
 from .push_client import ChevroletPushClient
 from .storage import push_store
+from .vehicle import CommandStatus
 
 _LOGGER = logging.getLogger(__name__)
 CONF_PUSH = "push_enabled"
@@ -257,8 +259,12 @@ class PushManager:
         now = dt_util.utcnow()
         stamp = now.isoformat()
         item = Notification(stamp, kind, alert, match, self._refresh_plan(kind, match), fingerprint)
+        reply = None
         if subscription:
             self._handle_subscription(item, subscription)
+        elif (self._enabled and not self.hass.is_stopping and self.coordinator.is_electric is not False
+              and kind == "command_response" and match == "matched"):
+            reply = self._handle_ev_reply(item, payload, now)
         self.history.add(item, payload)
         self.attributes.update(messages=self.attributes["messages"] + 1, last_kind=kind, vehicle_match=match,
                                last_alert_type=alert, last_received=stamp)
@@ -266,22 +272,32 @@ class PushManager:
             self.notify()
         self.hass.bus.async_fire(EVENT, {"kind": kind, "vehicle_match": match, "alert_type": alert,
                                          "entity_id": self.entity_id, "config_entry_id": self.entry.entry_id})
-        # Read the original delivery only. History may be disabled or filtered.
-        if (not subscription and self._enabled and not self.hass.is_stopping
-                and self.coordinator.is_electric is not False and kind == "command_response" and match == "matched"):
-            vin = self.coordinator.vin
-            reply = ev_response(payload, vin, self.coordinator.client.known_ev_id(vin), now)
-            if reply and reply.ref:
-                self.coordinator.confirm_push(reply)
-            if reply and reply.fields is not None:
-                task = self.entry.async_create_task(
-                    self.hass, self._apply_telemetry(item, reply.fields), "Chevrolet EV push update"
-                )
-                self._updates.add(task)
-                task.add_done_callback(self._updates.discard)
+        if reply and reply.fields is not None:
+            task = self.entry.async_create_task(
+                self.hass, self._apply_telemetry(item, reply.fields), "Chevrolet EV push update"
+            )
+            self._updates.add(task)
+            task.add_done_callback(self._updates.discard)
         if item.refresh_result == "pending":
             self._next_read = monotonic() + 60
             self.entry.async_create_task(self.hass, self._read_stored(item), "Chevrolet alert data read")
+
+    def _handle_ev_reply(self, item: Notification, payload: dict, now: datetime) -> EVResponse | None:
+        """Read the original delivery before applying the optional capture policy."""
+        vin = self.coordinator.vin
+        reply = ev_response(payload, vin, self.coordinator.client.known_ev_id(vin), now)
+        if not reply or not reply.ref:
+            return reply
+
+        # A rejection may arrive after an HTTP error ended tracking. Keep
+        # its code, but only attach a command name on an exact live match.
+        command = self.coordinator.confirm_push(reply)
+        if command:
+            item.command = command.value
+        if command or reply.error_code:
+            item.command_status = (CommandStatus.COMPLETED if reply.success else CommandStatus.FAILED).value
+            item.gm_error_code = reply.error_code
+        return reply
 
     def _handle_subscription(self, item: Notification, subscription: CommandReply) -> None:
         """Keep the reported outcome in history even if another client sent the command."""

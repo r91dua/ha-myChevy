@@ -21,6 +21,7 @@ from custom_components.chevy_on_demand import (
     CONFIG_ENTRY_MINOR_VERSION, DOMAIN, EV_REFRESH_STATUS, google_receiver, push, push_api, token_store,
 )
 from custom_components.chevy_on_demand.gm_auth import GMAuth
+from custom_components.chevy_on_demand.ev_session import EVSession
 from custom_components.chevy_on_demand.http import CloudError
 from custom_components.chevy_on_demand.payload import (
     CONF_SAVE_PAYLOADS, MAX_BYTES, MAX_ENCODED_CHARS, MAX_RESULTS_BYTES,
@@ -722,7 +723,7 @@ async def test_invalid_or_foreign_push_cannot_change_sensors(hass):
         entry = await login(hass)
         listener = await asyncio.wait_for(net.clients.get(), 2)
         coordinator = entry.runtime_data
-        coordinator.client._ev_sessions[VIN] = ("fixture", "test-car", 0)
+        coordinator.client._ev_sessions[VIN] = EVSession("fixture", "test-car", 0, "test-sid", "globalb")
         now = dt_util.utcnow()
         record = {"vehicleId": "test-car", "soc": 83, "ts": now.isoformat()}
         wrong_service = ev_delivery(record)
@@ -833,7 +834,7 @@ async def test_vehicle_control_receipt_uses_sent_reference_and_no_status_request
     client = VehicleClient(auth)
     with (
         patch.object(client, "capabilities", AsyncMock(return_value=ControlSupport({Command.SET_LIMIT: "eligible"}))),
-        patch.object(client, "_ev_session", AsyncMock(return_value=("fixture", "test-car"))),
+        patch.object(client, "_ev_session", AsyncMock(return_value=EVSession("fixture", "test-car", 0, "test-sid", "globalb"))),
         patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(return_value={})) as post,
     ):
         receipt = await client.send(VIN, Command.SET_LIMIT, 85)
@@ -957,7 +958,7 @@ async def run_status_poll(hass, net, entry, final):
     """Exercise the real disconnected monitor, status client and entity updates."""
     coordinator = entry.runtime_data
     coordinator.client.auth.authorized_vins = [VIN]
-    coordinator.client._ev_sessions[VIN] = ("fixture", "test-car", 0)
+    coordinator.client._ev_sessions[VIN] = EVSession("fixture", "test-car", 0, "test-sid", "globalb")
     coordinator.data.capability.controls[Command.LOCK] = "eligible"
     url = "https://na-mobile-api.gm.com/veh/cmd/v3/status/example"
     pending = {"requestId": "fixture-request", "status": "PENDING", "url": url}
@@ -1547,3 +1548,73 @@ async def test_charge_now_status_confirms_measurement_without_retry(hass, captur
         assert bool(owner.push.history.records) == capture
         get.assert_awaited_once()
         net.reads.assert_awaited_once_with(VIN)
+
+
+def denied_ev_delivery(ref, code=403):
+    delivery = ev_delivery(ref=ref, success=False)
+    delivery["data"]["silentContent"] = json.dumps({
+        "ref": ref, "success": False, "error": code, "message": "private response details",
+    })
+    return delivery
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("timing", ["early", "pending", "after_http_denial"])
+async def test_charge_denial_summary_is_safe_even_after_http_403(hass, timing, capture):
+    with network(expected_commands=1) as net:
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        owner = entry.runtime_data
+        owner.data.capability.controls[Command.SET_LIMIT] = "eligible"
+        sample = denied_ev_delivery("target-request")
+
+        async def submit(*args):
+            if timing == "early":
+                listener.callback(sample, "early", None)
+            if timing == "after_http_denial":
+                raise CloudError(403, stage="ev_command")
+            return CommandReceipt(request_id="target-request")
+
+        net.commands.side_effect = submit
+        if timing == "pending":
+            await owner.async_send(Command.SET_LIMIT, 90)
+            listener.callback(denied_ev_delivery("another-client"), "unrelated", None)
+            assert owner.commands.pending is not None
+            assert owner.push.history.records[0].command is None
+        else:
+            with pytest.raises(HomeAssistantError, match="403"):
+                await owner.async_send(Command.SET_LIMIT, 90)
+        if timing != "early":
+            listener.callback(sample, "late", None)
+        row = owner.push.history.records[0].public()
+        assert row["gm_error_code"] == 403
+        assert row["command_status"] == CommandStatus.FAILED
+        assert ("payload" in row) == capture
+        if timing == "pending":
+            assert row["command"] == Command.SET_LIMIT
+        else:
+            assert "command" not in row
+        assert owner.commands.pending is None and owner.commands.charge_check is None
+        assert "403" in owner.command_result
+        assert owner.data.metrics.charge_limit is None
+        net.commands.assert_awaited_once()
+        net.reads.assert_awaited_once_with(VIN)
+        await owner.push.history.async_set_capture(False)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        restored = entry.runtime_data.push.history.records[0].public()
+        assert restored["gm_error_code"] == 403
+        assert "payload" not in restored
+        saved = await history_store(hass, entry).async_load()
+        for private in ("target-request", "private response details", VIN):
+            assert private not in str(saved)
+
+
+@pytest.mark.parametrize("code", ["401", 403, "private response", {"code": 403}, 403.0, True])
+async def test_only_known_ev_denial_codes_reach_summaries(hass, code):
+    with network() as net:
+        entry = await login(hass)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        listener.callback(denied_ev_delivery("other", code), "unmatched", None)
+        row = entry.runtime_data.push.history.records[0].public()
+        assert row.get("gm_error_code") == {"401": 401, "403": 403}.get(str(code))
+        assert "private response" not in str(row)

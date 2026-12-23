@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from uuid import UUID
 
+from .ev_session import APP_VERSION
 from .http import GM_HOST, CloudError, request_json
 from .vehicle import VehicleClient
 
@@ -77,7 +78,7 @@ class Notifications:
             headers={**headers, "GCCX-Request-Context": "UserClaims " + bearer},
             json={
                 "deviceId": self.device, "customerIssName": NAME,
-                "appId": "com.gm.chevrolet.nomad.ownership.owner", "appVersion": "8.24.0",
+                "appId": "com.gm.chevrolet.nomad.ownership.owner", "appVersion": APP_VERSION,
                 "pushNotificationId": receiver_token, "pushNotificationProvider": "FCM", "email": email,
             },
         )
