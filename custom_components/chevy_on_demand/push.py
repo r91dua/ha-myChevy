@@ -16,6 +16,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from .command_push import CommandReply, subscription_reply
+from .enrollment import Enrollment
 from .ev_push import EVResponse, ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
@@ -61,6 +62,7 @@ class PushManager:
         self.entry = entry
         self.coordinator = coordinator
         self.store = push_store(hass, entry)
+        self.enrollment = Enrollment(self)
         self.vehicle = digest(coordinator.vin)
         self.history = NotificationHistory(
             hass, entry, self.vehicle, save_payloads=entry.options.get(CONF_SAVE_PAYLOADS) is True
@@ -110,7 +112,7 @@ class PushManager:
                 self.hass, self._run(verify), "Chevrolet push receiver"
             )
 
-    def _preferences(self, prefs):
+    def update_preferences(self, prefs):
         self.attributes.update(gm_device_listed=prefs.present, charging_alerts=prefs.charging)
 
     def _restore_preferences(self, record):
@@ -123,11 +125,11 @@ class PushManager:
         record = await self.store.async_load()
         if record is not None and not belongs_to(record, self.entry):
             raise CloudError(reason="receiver_identity")
+        api = Notifications(self.coordinator.client, self.coordinator.vin)
         if record and record.get("registered") and not verify:
             self._restore_preferences(record)
-            return record["credentials"]
+            return record, api, None
 
-        api = Notifications(self.coordinator.client, self.coordinator.vin)
         self._state("checking_gm")
         try:
             prefs = await api.lookup()
@@ -136,9 +138,10 @@ class PushManager:
             if (record and record.get("registered")
                     and (error.status == 429 or error.status >= 500 or error.reason == "transport")):
                 self.attributes.update(gm_device_listed=None, charging_alerts=None)
-                return record["credentials"]
+                self.coordinator.record_retry(error)
+                return record, None, None
             raise
-        self._preferences(prefs)
+        self.update_preferences(prefs)
         if not record:
             record = {"device": api.device, "account": self.entry.unique_id, "vehicle": self.vehicle}
             if prefs.present:
@@ -164,13 +167,17 @@ class PushManager:
             await self.store.async_save(record.copy())
             self._state("verifying_gm")
             try:
-                self._preferences(await api.lookup())
-            except Exception:
+                prefs = await api.lookup()
+                self.update_preferences(prefs)
+            except Exception as err:
+                if isinstance(err, CloudError):
+                    self.coordinator.record_retry(err)
+                api = prefs = None
                 self.attributes.update(gm_device_listed=None, charging_alerts=None)
                 _LOGGER.warning("GM accepted the Chevrolet receiver but preference verification failed")
         record["preferences"] = {key: self.attributes[key] for key in ("gm_device_listed", "charging_alerts")}
         await self.store.async_save(record)
-        return record["credentials"]
+        return record, api, prefs
 
     async def _run(self, verify):
         if {"chevy_push.binary_sensor", "binary_sensor.chevy_push"} & self.hass.config.components:
@@ -178,7 +185,7 @@ class PushManager:
             return
         self._state("loading")
         try:
-            credentials = await self._prepare(verify)
+            record, api, prefs = await self._prepare(verify)
         except Exception as err:
             # Never expose response bodies, notification contents or credentials in HA.
             step = self.attributes["registration"]
@@ -186,6 +193,25 @@ class PushManager:
             _LOGGER.warning("Chevrolet push failed at %s (%s). Vehicle reads remain available",
                             step, type(err).__name__)
             return
+        # Enrollment must neither delay FCM startup nor survive an unload.
+        enrollment = None
+        if "enrollment" in record:
+            self.enrollment.restore(record)
+        elif api is not None:
+            enrollment = self.entry.async_create_background_task(
+                self.hass, self.enrollment.run(record, api, prefs), "Chevrolet notification enrollment"
+            )
+        else:
+            self.enrollment.set_status("unavailable")
+        del api, prefs
+        try:
+            await self._listen(record["credentials"])
+        finally:
+            if enrollment:
+                enrollment.cancel()
+                await asyncio.gather(enrollment, return_exceptions=True)
+
+    async def _listen(self, credentials):
         while True:
             self._state("registered")
             client = ChevroletPushClient(

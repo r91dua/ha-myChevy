@@ -38,6 +38,8 @@ Only the GM One HTTPS origin can supply EV session updates. The integration keep
 
 The repository includes the shared OAuth client identifiers and the Firebase Android app settings from myChevrolet 8.24.0 for automatic registration. [Firebase documents the role of client API keys](https://firebase.google.com/docs/projects/api-keys). GM manages the project and its restrictions. This project cannot verify those restrictions or guarantee continued access. No personal login, service account, server key or pre-registered receiver is required in the source.
 
+With push enabled, 0.5.20 also attempts automatic enrollment for eligible vehicle alerts, including trip and location alerts, on setup or upgrade. The integration sends a single HA contact ID per change. It checks other destinations in memory during verification. Contact lists, contact IDs and preference responses are excluded from storage, logs and entities. The private push store and the diagnostic sensor retain category codes and enrollment outcomes. This is separate from notification history, which can include sensitive trip details when payload capture is enabled.
+
 Enabling push creates a separate destination on your GM account. The integration targets only its own device ID. GM's behavior with multiple receivers is unverified. Turning push off pauses listening and keeps the saved registration. Removing the config entry requests removal of the matching HA destination at GM and clears the integration's local stores. That remote request can fail if the session has expired or GM is unavailable. Check GM notification settings afterward. Independently retained backups and Recorder history may remain.
 
 ## Reporting problems

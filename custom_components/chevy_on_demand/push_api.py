@@ -1,50 +1,13 @@
 """GM notification preferences and registration for this HA device only."""
 
-from dataclasses import dataclass
 from uuid import UUID
 
 from .ev_session import APP_VERSION
 from .http import GM_HOST, CloudError, request_json
+from .notification_preferences import CATEGORIES, NAME, Preferences, preferences
 from .vehicle import VehicleClient
 
 BASE = f"https://{GM_HOST}/notif/cust/preferences/v1"
-NAME = "Home Assistant"
-
-
-@dataclass(frozen=True)
-class Preferences:
-    present: bool
-    charging: bool | None
-
-
-def preferences(data, device):
-    """A registration may appear in multiple categories. Never target another device."""
-    def lowercase(record):
-        return {k.lower(): v for k, v in record.items()}
-
-    types = lowercase(data).get("notificationtypes")
-    if not isinstance(types, list):
-        raise CloudError(reason="missing_preferences")
-    present = False
-    charging = None
-    for record in types:
-        category = lowercase(record)
-        for item in category.get("contactmechanisms") or []:
-            mechanism = lowercase(item)
-            if mechanism.get("category") != "MYBRAND_MOBILE_APP":
-                continue
-            for row in mechanism.get("contactmechanismdetails") or []:
-                contact = lowercase(row)
-                if str(contact.get("address")).strip().lower() != device.lower():
-                    continue
-                if contact.get("customerissname") != NAME:
-                    raise CloudError(reason="different_device")
-                present = True
-                if category.get("code") == "CHARGING":
-                    value = str(contact.get("receivenotfn")).lower()
-                    if value in ("true", "y", "1", "false", "n", "0"):
-                        charging = value in ("true", "y", "1")
-    return Preferences(present, charging)
 
 
 class Notifications:
@@ -67,7 +30,25 @@ class Notifications:
             self.client.auth.session, "GET", f"{BASE}/customers/{profile}/notificationTypes",
             GM_HOST, params={"status": "ACTIVE", "VIN": self.vin}, headers=headers, list_key="notificationTypes",
         )
-        return preferences(result, self.device)
+        return preferences(result, self.device, self.vin, profile)
+
+    async def enable_contact(self, prefs: Preferences, code: str):
+        """Use the app's single-type patch. Never send the full contact list."""
+        if code not in CATEGORIES or prefs.states.get(code) != "disabled" or code not in prefs.ids:
+            raise CloudError(reason="unverified_contact")
+        _, profile, _, headers = await self._session()
+        if (profile, self.device, self.vin) != prefs.identity:
+            raise CloudError(reason="different_receiver")
+        await request_json(
+            self.client.auth.session, "POST", f"{BASE}/customers/{profile}/notificationTypes/{code}",
+            GM_HOST, headers=headers, allow_empty=True,
+            json={
+                "enabled": True, "vin": self.vin,
+                "PatchContactMechanisms": [
+                    {"ContactMechanismDetails": [{"id": prefs.ids[code], "receiveNotfn": True}]}
+                ],
+            },
+        )
 
     async def register(self, receiver_token):
         bearer, _, email, headers = await self._session()

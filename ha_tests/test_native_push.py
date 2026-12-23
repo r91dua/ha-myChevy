@@ -1623,3 +1623,52 @@ async def test_only_known_ev_denial_codes_reach_summaries(hass, code):
         row = entry.runtime_data.push.history.records[0].public()
         assert row.get("gm_error_code") == {"401": 401, "403": 403}.get(str(code))
         assert "private response" not in str(row)
+
+
+@pytest.mark.parametrize(("upgrade", "interrupt"), [(True, False), (True, True), (False, False)])
+async def test_enroll_once_with_independent_listener(hass, upgrade, interrupt):
+    """New and existing installations keep the original destination across reloads."""
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def enable(prefs, code):
+        started.set()
+        await proceed.wait()
+
+    pending = push_api.Preferences(True, False, {"CHARGING": "disabled"}, {"CHARGING": "fixture-id"})
+    confirmed = push_api.Preferences(True, True, {"CHARGING": "enabled"}, {"CHARGING": "fixture-id"})
+    with network() as net, patch.object(push.Notifications, "enable_contact", AsyncMock(side_effect=enable)) as post:
+        net.lookup.side_effect = [ABSENT, PRESENT if upgrade else pending, confirmed]
+        entry = await login(hass, **{CONF_SAVE_PAYLOADS: upgrade})
+        await asyncio.wait_for(net.clients.get(), 2)
+        storage = push.push_store(hass, entry)
+        if upgrade:
+            stored = await storage.async_load()
+            stored.pop("enrollment")
+            await storage.async_save(stored)
+            net.lookup.side_effect = [pending, confirmed]
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await asyncio.wait_for(net.clients.get(), 2)
+        await asyncio.wait_for(started.wait(), 2)
+        assert entry.runtime_data.push.connected
+        assert (await storage.async_load())["enrollment"]["status"] == "interrupted"
+        sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_preferences")
+        assert hass.states.is_state(sensor, "checking")
+        if not interrupt:
+            proceed.set()
+            async with asyncio.timeout(2):
+                while hass.states.is_state(sensor, "checking"):
+                    await asyncio.sleep(0.01)
+        # Reload during an in-flight upgrade models an interrupted POST.
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        result = hass.states.get(sensor)
+        assert result.state == ("interrupted" if interrupt else "verified")
+        assert result.attributes["confirmed"] == ([] if interrupt else ["CHARGING"])
+        assert "fixture-id" not in str((result, await storage.async_load()))
+        assert net.lookup.await_count == (4 if upgrade and not interrupt else 3)
+        post.assert_awaited_once_with(pending, "CHARGING")
+        net.google.assert_awaited_once()
+        net.register.assert_awaited_once()
+        net.reads.assert_awaited_once()
+        await hass.config_entries.async_unload(entry.entry_id)

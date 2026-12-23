@@ -151,7 +151,10 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    async_add_entities([NotificationHistorySensor(coordinator), VehicleDetailsSensor(coordinator)])
+    async_add_entities([
+        NotificationHistorySensor(coordinator), NotificationPreferencesSensor(coordinator),
+        VehicleDetailsSensor(coordinator),
+    ])
     descriptions = list(HEALTH_DESCRIPTIONS)
     if coordinator.is_electric is not False:
         descriptions.extend(EV_DESCRIPTIONS)
@@ -215,6 +218,35 @@ class VehicleDetailsSensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity)
         if snapshot and snapshot.capability.details:
             return {**snapshot.capability.details, **snapshot.freshness("controls")}
         return None
+
+
+class NotificationPreferencesSensor(SensorEntity):
+    """Last enrollment outcome for this installation, independent of message capture."""
+
+    _attr_has_entity_name = True
+    _attr_name = "GM notification preferences"
+    _attr_icon = "mdi:bell-check-outline"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_should_poll = False
+
+    def __init__(self, coordinator):
+        self.enrollment = coordinator.push.enrollment
+        self._attr_unique_id = f"{coordinator.vin}_notification_preferences"
+        self._attr_device_info = coordinator.device
+
+    async def async_added_to_hass(self):
+        self.enrollment.notify = self.async_write_ha_state
+
+    async def async_will_remove_from_hass(self):
+        self.enrollment.notify = None
+
+    @property
+    def native_value(self):
+        return self.enrollment.status
+
+    @property
+    def extra_state_attributes(self):
+        return self.enrollment.summary()
 
 
 class NotificationHistorySensor(SensorEntity):

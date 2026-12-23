@@ -89,3 +89,11 @@ History retains up to 50 entries across restarts. Capture defaults off. With cap
 ## Reuse vehicle details
 
 GM supplies capability information alongside command eligibility. Extract selected fields during normal reads and validate them again on cache restore. Keep personal account sections out of the snapshot. An absent diagnostics list means unknown support. An explicit empty list has count zero. A listed diagnostic indicates a capability. Establishing current vehicle state requires an actual measurement.
+
+## Enroll only the HA contact
+
+The myChevrolet 8.24.0 notification editor supports a single-type POST with a contact detail ID. Its body includes `enabled: true`. Require the category to be explicitly enabled already and scoped to the selected vehicle. The app also has a bulk update and a trip toggle without a contact ID. Do not use those fallbacks. A Firebase token alone cannot select GM's notification preferences.
+
+Match the device UUID and Home Assistant label on one app contact. Reject duplicate or shared identifiers and changes in the signed-in profile. After each write, compare the next directory with the expected single change. Stop on missing confirmation, a changed destination, a stale plan or a GM cooldown. Do not attempt to restore another device's settings. The undisclosed behavior of GM's backend still needs live verification.
+
+Start enrollment alongside the listener for new receivers and upgrades. Store a marker in the identity-bound push record before sending a change. An interrupted write is ambiguous, so do not replay it on subsequent setup or reauthentication. Keep push delivery independent of the outcome, payload capture and polling. Adding new categories requires a review of scope, consent and upgrade behavior.
