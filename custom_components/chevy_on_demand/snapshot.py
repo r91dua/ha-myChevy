@@ -15,7 +15,7 @@ from .telemetry import (
     number,
     scalar,
 )
-from .vehicle import GM_ONE_TARGET, V3_TARGET, Command, ControlSupport
+from .vehicle import GM_ONE_TARGET, Command, ControlSupport
 from .vehicle_details import clean_details
 
 
@@ -98,7 +98,7 @@ class Snapshot:
                     unsupported = record.get("unsupported_routes", [])
                     legacy = record.get("legacy_actions", [])
                     missing = record.get("missing_routes", [])
-                    route = record.get("charge_limit_route")
+                    permission = record.get("ev_default_chrg")
                     snapshot.capability = ControlSupport(
                         {command: status for command in Command if isinstance(status := controls.get(command.value), str)},
                         {name: status for name, status in advertised.items() if FIELD_NAME.fullmatch(name) and isinstance(status, str)},
@@ -107,7 +107,9 @@ class Snapshot:
                         tuple(command for command in Command if command.value in legacy)
                         if isinstance(legacy, (list, tuple)) else (),
                         details=clean_details(record.get("details")),
-                        charge_limit_route=route if route in (V3_TARGET, GM_ONE_TARGET) else None,
+                        # A cached 0.5.14 route must never suggest a future v3 write.
+                        charge_limit_route=GM_ONE_TARGET if controls.get(Command.SET_LIMIT.value) == "eligible" else None,
+                        ev_default_chrg=permission if permission in ("enabled", "disabled") else "unknown",
                         missing_routes=tuple(name for name in missing if isinstance(name, str) and name in advertised
                                              and FIELD_NAME.fullmatch(name)) if isinstance(missing, (list, tuple)) else (),
                     )

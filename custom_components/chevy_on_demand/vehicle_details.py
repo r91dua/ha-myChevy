@@ -70,6 +70,26 @@ def _capability(value: object, depth: int = 0):
     return None
 
 
+def charging_permission(commands: Mapping, vin: str) -> str:
+    """Check the selected vehicle before the diagnostic projection drops IDs."""
+    rows = _object(commands.get("permissions")).get("devicePermissions")
+    if not isinstance(rows, list):
+        return "unknown"
+    selected = [row for row in rows if isinstance(row, dict) and row.get("id") == vin]
+    for row in selected:
+        disabled = row.get("disabledPermissions", [])
+        if isinstance(disabled, list) and any(
+            (item.get("code") if isinstance(item, dict) else item) == "EV_DEFAULT_CHRG"
+            for item in disabled
+        ):
+            return "disabled"
+    if len(selected) == 1:
+        allowed = selected[0].get("permissions")
+        if isinstance(allowed, list) and "EV_DEFAULT_CHRG" in allowed:
+            return "enabled"
+    return "unknown"
+
+
 def _permissions(permissions: dict) -> dict:
     """Device registrations can contain account-specific IDs next to permission lists."""
     selected = {}

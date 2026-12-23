@@ -1,9 +1,11 @@
 """GM One EV session metadata. Never save session IDs or tokens to HA storage."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from secrets import token_hex
 from time import monotonic, time
+
+import jwt
 
 from .http import CloudError
 
@@ -32,6 +34,27 @@ def ev_params(vin: str, device_id: str, sid: str, pid: str) -> dict[str, str]:
     }
 
 
+def _deadline(token: str) -> tuple[float, str]:
+    """Use exp only for cache timing. GM authorizes the request, never a local claim."""
+    if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,8192}", token) or "," in token:
+        raise CloudError(stage="ev_session", reason="invalid_ev_session")
+    if token.count(".") == 2:
+        try:
+            claims = jwt.decode(token, options={"verify_signature": False})
+        except (jwt.PyJWTError, ValueError, TypeError, RecursionError, OverflowError):
+            raise CloudError(stage="ev_session", reason="invalid_ev_session") from None
+        if "exp" in claims:
+            exp = claims["exp"]
+            if type(exp) not in (int, float) or not 0 < exp < 253402300800:
+                raise CloudError(stage="ev_session", reason="invalid_ev_session")
+            # Avoid starting a request with a token about to expire.
+            remaining = exp - time() - 30
+            if remaining <= 0:
+                raise CloudError(stage="ev_session", reason="ev_session_expired")
+            return monotonic() + remaining, "jwt"
+    return monotonic() + 1800, "fallback"
+
+
 @dataclass(frozen=True, repr=False)
 class EVSession:
     """Bind one authorized VIN to its GM vehicle ID and EV session."""
@@ -41,25 +64,55 @@ class EVSession:
     expires: float
     sid: str
     architecture: str
+    source: str = "body"
+    expiry_source: str = "fallback"
+    rotated: bool = False
+
+    def diagnostics(self) -> dict[str, str | bool]:
+        """Only fixed labels and a flag may outlive session invalidation."""
+        return {
+            "ev_session_source": self.source,
+            "ev_session_expiry": self.expiry_source,
+            "ev_session_rotated": self.rotated,
+        }
+
+    def with_header(self, token: str) -> "EVSession":
+        if token == self.token:
+            # Echoing the same opaque token must not extend its lifetime.
+            return replace(self, source="header")
+        expires, expiry_source = _deadline(token)
+        return replace(self, token=token, expires=expires, source="header", expiry_source=expiry_source, rotated=True)
 
     @classmethod
-    def from_response(cls, response: dict, vin: str, sid: str) -> "EVSession":
+    def from_response(cls, response: dict, vin: str, sid: str, header: str | None = None) -> "EVSession":
         records = response.get("results")
         if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
             raise CloudError(stage="ev_session", reason="invalid_ev_session")
         item = records[0]
         login = item.get("loginResponse")
         metrics = item.get("getVehicleChargingMetricsResponse")
-        token = login.get("token") if isinstance(login, dict) else None
+        body_token = login.get("token") if isinstance(login, dict) else None
+        token = header if header is not None else body_token
         vehicle_id = metrics.get("vehicleId") if isinstance(metrics, dict) else None
         if not isinstance(token, str) or not token.strip() or not isinstance(vehicle_id, str) or not vehicle_id.strip():
             raise CloudError(stage="ev_session", reason="invalid_ev_session")
-        if any(metrics.get(key, vin) != vin for key in ("vehicleVIN", "vehicleVin", "vin", "VIN")):
-            raise CloudError(stage="ev_session", reason="unexpected_vehicle")
+        for section in (response, item, login, metrics):
+            if not isinstance(section, dict):
+                continue
+            if section.get("success", True) is not True or section.get("error") or section.get("errors"):
+                raise CloudError(stage="ev_session", reason="invalid_ev_session")
+            if any(section.get(key, vin) != vin for key in ("vehicleVIN", "vehicleVin", "vin", "VIN")):
+                raise CloudError(stage="ev_session", reason="unexpected_vehicle")
         info = item.get("getLoginInfoResponse")
         related = info.get("relatedVehicles") if isinstance(info, dict) else None
         architecture = _architecture(related, vin, vehicle_id)
-        return cls(token, vehicle_id, monotonic() + 1800, sid, architecture)
+        expires, expiry_source = _deadline(token)
+        return cls(
+            token, vehicle_id, expires, sid, architecture,
+            source="header" if header is not None else "body",
+            expiry_source=expiry_source,
+            rotated=header is not None and isinstance(body_token, str) and bool(body_token) and header != body_token,
+        )
 
 
 def _architecture(vehicles: object, vin: str, vehicle_id: str) -> str:

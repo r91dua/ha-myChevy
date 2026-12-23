@@ -33,7 +33,6 @@ _STAGE_LABELS = {
     "command_eligibility": "Checking eligibility",
     "ev_session": "Opening the EV session",
     "ev_command": "Submitting the EV command",
-    "v3_target": "Submitting setTargetChargeLevel (EV v3)",
     "vehicle_command": "Submitting the command",
     "gm_token_exchange": "Opening the GM vehicle session",
     "microsoft_token": "Refreshing the GM account session",
@@ -149,6 +148,13 @@ class CommandManager:
                 return "GM reply did not match the charging request"
             case "command_response_error" if command in CHARGING_CONTROLS:
                 return "GM reported a charging error"
+            case "ev_session_expired":
+                return "GM returned an expired or expiring EV session"
+            case "charging_permission_disabled":
+                support.controls[command] = "EV_DEFAULT_CHRG disabled"
+                support.ev_default_chrg = "disabled"
+                support.charge_limit_route = None
+                status = "GM reports EV_DEFAULT_CHRG disabled for this vehicle"
             case "command_not_eligible":
                 support.controls[command] = "eligibility changed"
                 status = "GM no longer reports eligibility"

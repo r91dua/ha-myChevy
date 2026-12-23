@@ -9,7 +9,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Browser sign-in, vehicle selection, options and reauthentication | `config_flow.py` and `gm_auth/` |
 | Config entry migration, restoring state, starting and stopping services, removal | `__init__.py` |
 | GM requests, advertised commands, allowed routes, receipts and status links | `http.py` and `vehicle.py` |
-| EV client version, per-session context and vehicle architecture validation | `ev_session.py` and `VehicleClient._ev_session` |
+| GM One session expiry, header updates and vehicle architecture validation | `ev_session.py`, `VehicleClient._ev_session` and `VehicleClient._accept_ev_header` |
 | Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
@@ -28,7 +28,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 3. **Firebase delivery.** `PushManager._receive` deduplicates delivery IDs, classifies the message and emits a metadata event. `command_push.subscription_reply` validates silent subscription results for EV and non-EV controls. `CommandManager.confirm` checks the action and request ID, including replies that arrive before the POST receipt. `ev_push.ev_response` validates a matching silent response from the original delivery. The reference can confirm a request. Valid readings go to `async_apply_ev_push` independently of confirmation.
 4. **Command status.** `CommandManager` can check a pending command when push is offline. `VehicleClient.command_status` checks the returned request ID. `status_poll.status_sections` checks vehicle identity along known response paths. Successful or partially successful replies can supply readings to `merge_status`. A status alone leaves measurements unchanged.
 
-5. **Charge limit routing.** `vehicle.command_support` selects a fixed route from the current catalog. `VehicleClient.send` checks it again on each submission. EV v3 shares the mobile command transport with Charge now. GM One uses the EV session. The GM command catalog sensor exposes only the route name from the latest controls read.
+5. **Charge limit routing.** `vehicle.command_support` checks catalog eligibility and recognized paths. `vehicle_details.charging_permission` checks the selected VIN before filtering the permissions. `VehicleClient.send` rechecks the catalog and sends a single GM One target request. Charge now keeps its separate override transport. The GM command catalog sensor combines the controls snapshot with fixed labels from the last in-memory EV session.
 
 6. **Charging control responses.** The client checks the request and vehicle identity before passing immediate readings to the coordinator. `status_poll.py` shares field validation and clock checks across immediate and polled responses. A direct response uses the source `command_response` and bypasses notification history. `ChargeCheck` observes only fields supplied by fresh samples. It can remain active after GM reports command success.
 

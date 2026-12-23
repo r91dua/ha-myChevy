@@ -24,6 +24,10 @@ Disabling capture removes saved payloads from notification history. Selected veh
 
 The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
 
+## GM One EV sessions
+
+Only the GM One HTTPS origin can supply EV session updates. The integration keeps these tokens in memory and excludes them from response metadata representations, HA sensor attributes and stored snapshots. Local JWT expiry parsing only determines when to discard a cached session. It never grants access. The command catalog shows a fixed permission status, session source, expiry method and change flag. The EV session labels clear on reload. The selected VIN is matched before discarding permission record identifiers.
+
 ## Client settings and account separation
 
 The repository includes the shared OAuth client identifiers and the Firebase Android app settings from myChevrolet 8.24.0 for automatic registration. [Firebase documents the role of client API keys](https://firebase.google.com/docs/projects/api-keys). GM manages the project and its restrictions. This project cannot verify those restrictions or guarantee continued access. No personal login, service account, server key or pre-registered receiver is required in the source.

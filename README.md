@@ -15,7 +15,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
 | Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
-| Charge limit and Charge now | GM rejected GM One charge-limit requests on the test Equinox. The experimental EV v3 target and Charge now have only been exercised with simulated responses. |
+| Charge limit and Charge now | The test Equinox returned 403 on earlier GM One and EV v3 charge-limit attempts. Session updates in 0.5.15 and Charge now have only been tested with simulated responses. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
 
@@ -157,19 +157,23 @@ To verify a response, check **Diagnostic → Notification history**. A recognize
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 
-### Testing charging controls in 0.5.14
+### Testing charging controls in 0.5.15
 
-The test Equinox returned HTTP 403 on the GM One path in 0.5.12 and 0.5.13. Version 0.5.14 adds an experimental EV v3 path for **Charge limit**. The Android command client exposes a numeric `targetChargeLevel` input. HA sends that field in JSON. The exact wire format and live acceptance are unverified. The app's percentage screen used the separate GM One path in the code we inspected.
+**Charge limit** uses GM One `performSetChargingSettings` again. There is no v3 charge-limit write or second attempt. The test Equinox returned HTTP 403 with both previous implementations. The updated session handling has passed offline tests. A live fix remains unconfirmed.
 
-After updating and restarting HA, press **Read vehicle data** once. Open **Diagnostic → GM command catalog** and look for `charge_limit_route`. This describes the last controls read. HA checks eligibility and the route again before each submission.
+After updating and restarting HA, press **Read vehicle data** once. Check **Diagnostic → GM command catalog**. Payload capture can stay off.
 
-| Route shown | What HA will do if the catalog stays the same |
+| Attribute | Meaning |
 | --- | --- |
-| `setTargetChargeLevel` | Use EV v3 for this vehicle. This is the route to test in 0.5.14. |
-| `performSetChargingSettings` | Keep the previous GM One behavior. Skip the v3 test. |
-| Empty | Check **Eligible Home Assistant controls**, `unsupported_routes` and `missing_routes`. An older cached snapshot can also lack this field. |
+| `charge_limit_route` | `performSetChargingSettings` when the target is available. An empty value means HA has no eligible route. |
+| `ev_default_chrg` | `enabled`, `disabled` or `unknown` for the selected vehicle. An explicit denial blocks a target change. Missing data leaves the normal GM One eligibility checks in place. |
+| `ev_session_source` | `header` when GM supplied a session header, `body` for a login-body token, or `invalid_header` if HA discarded an unusable update. |
+| `ev_session_expiry` | `jwt` uses the token's expiry with a 30-second margin. `fallback` uses 30 minutes when no expiry is available. |
+| `ev_session_rotated` | True if the session header differed from the login body or a later response changed the token during this session. |
 
-HA sends a single command. A denial or timeout never triggers a second write through another endpoint. If GM rejects the request, stop and check **Last remote command**. A v3 HTTP error identifies `setTargetChargeLevel (EV v3)`. **Save notification payloads** can stay off. A 403 alone gives no further reason for the denial. Avoid posting full payloads or personal identifiers.
+Session fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
+
+Try a single supported target change and check **Last remote command**. If GM denies the request, stop. A 403 alone gives no further reason. Share only the diagnostic labels above and the error code. Keep full payloads, identifiers and tokens private.
 
 - **Charge limit** sets the battery target percentage. Use a value your car offers, such as 80, 90 or 100. Check which charging location profile the vehicle is using. The number displays the last measured target. Charging power is a separate setting.
 - **Charge now** requests a one-time override. Test when plugged in, below the target and waiting for a schedule. The button sends no schedule or charging mode changes. A delayed mode can remain selected during active charging.

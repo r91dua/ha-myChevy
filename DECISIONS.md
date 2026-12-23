@@ -38,6 +38,16 @@ Select EV v3 only for an eligible `evTargetChargeLevelUpdate` or `setTargetCharg
 
 Use GM's mobile command receipt and request ID for v3, as for Charge now. A successful acknowledgement or an echo of the requested percentage cannot establish a new measured target. Check fresh telemetry separately. The live v3 request and reply remain unverified.
 
+## GM One charge limit and EV session updates in 0.5.15
+
+The test vehicle returned an immediate HTTP 403 through EV v3 in 0.5.14. Restore the GM One percentage path used by the Android screen. A recognized VIN-specific v3 URL is a capability marker only. Keep conflict, eligibility and additional authorization checks. Never fall back to another write. Derive the route label from current controls when restoring old snapshots.
+
+The Android vehicle mapper derives entitlements from device permissions for the selected VIN. Check the raw record before the diagnostic projection removes IDs. Respect an explicit disabled `EV_DEFAULT_CHRG` even if the list also contains a grant. A missing or ambiguous grant stays unknown. The APK associates this entitlement with its v3 configuration. Unknown status alone cannot establish a GM One denial. Never add a permission flag to a request.
+
+GM One responses can carry a replacement session token. Accept the header only from the pinned EV origin on a successful, validated response. Prefer it to the session login body. Keep a response from a superseded session from replacing a newer one. An invalid renewal discards the session while preserving the accepted command result or measurement. A refusal invalidates the session without replay.
+
+Use JWT `exp` only to schedule cache invalidation, with a 30-second margin. Opaque tokens or tokens without expiry retain the 30-minute fallback. An unchanged header cannot extend that fallback. Only the next independent operation can open another session. There is no background keepalive. GM enforces authorization. The account login flow and scopes are unchanged. No evidence establishes that token rotation caused either 403.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

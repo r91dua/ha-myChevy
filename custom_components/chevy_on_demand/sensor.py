@@ -383,6 +383,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 "unsupported_routes": list(snapshot.capability.unsupported_routes),
                 "missing_routes": list(snapshot.capability.missing_routes),
                 "charge_limit_route": snapshot.capability.charge_limit_route,
+                "ev_default_chrg": snapshot.capability.ev_default_chrg,
+                **self.coordinator.client.ev_diagnostics(self.coordinator.vin),
                 "legacy_actions": [command.value for command in snapshot.capability.legacy_actions],
                 **snapshot.freshness("controls"),
             }

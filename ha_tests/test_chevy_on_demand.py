@@ -656,10 +656,10 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
     )
     entry.add_to_hass(hass)
     store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
-    route = "setTargetChargeLevel" if v3 else "performSetChargingSettings"
+    route = "performSetChargingSettings"
     details = {"vin": TEST_VIN, "commands": {"vehicleCommands": [{
         "name": "evTargetChargeLevelUpdate" if v3 else route, "isEligible": True,
-        "url": f"/veh/ev/v3/{route}/{TEST_VIN}" if v3 else f"/api/gmone/v1/vehicle/{route}",
+        "url": f"/veh/ev/v3/setTargetChargeLevel/{TEST_VIN}" if v3 else f"/api/gmone/v1/vehicle/{route}",
     }]}}
     responses = {
         "details": (200, json.dumps(details).encode()),
@@ -672,10 +672,9 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
     @asynccontextmanager
     async def response(method, url, **_kwargs):
         action = url.rsplit("/", 1)[1]
-        if action == TEST_VIN:
-            assert url == f"https://{GM_HOST}/veh/ev/v3/setTargetChargeLevel/{TEST_VIN}"
-            assert _kwargs["json"] == {"targetChargeLevel": 85}
-            action = "setTargetChargeLevel"
+        if action == route:
+            assert _kwargs["headers"]["x-gm-token"] == "updated-session"
+            assert _kwargs["data"]["tcl"] == "85"
         requests.append((method, action))
         status, body = responses[action]
 
@@ -683,7 +682,8 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
             for index in range(0, len(body), size):
                 yield body[index:index + size]
 
-        yield SimpleNamespace(status=status, headers={}, content=SimpleNamespace(iter_chunked=chunks))
+        headers = {"X-GM-Token": "updated-session"} if action == "initSession" else {}
+        yield SimpleNamespace(status=status, headers=headers, content=SimpleNamespace(iter_chunked=chunks))
 
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
@@ -706,16 +706,19 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(
             async_fire_time_changed(hass, dt_util.utcnow() + timedelta(days=1))
             await hass.async_block_till_done(wait_background_tasks=True)
 
-        stage = "Submitting setTargetChargeLevel (EV v3)" if v3 else "Submitting the EV command"
-        expected = f"{stage} returned GM HTTP 403"
+        expected = "Submitting the EV command returned GM HTTP 403"
         if gm_code:
             expected = f"{expected} (GM code {gm_code})"
         assert str(error.value) == f"{expected}. Vehicle execution was not verified."
         assert hass.states.get(status_id).state == f"Set charge limit: {expected}"
-        expected_requests = [("GET", "details")]
-        if not v3:
-            expected_requests.append(("POST", "initSession"))
-        assert requests == [*expected_requests, ("POST", route)]
+        assert requests == [("GET", "details"), ("POST", "initSession"), ("POST", route)]
+        attributes = hass.states.get(catalog_id).attributes
+        assert attributes["ev_session_source"] == "header"
+        assert attributes["ev_session_rotated"] is True
+        assert attributes["ev_session_expiry"] == "fallback"
+        assert attributes["ev_default_chrg"] == "unknown"
+        assert "updated-session" not in repr(attributes)
+        assert "updated-session" not in repr(coordinator.data.as_cache())
         assert coordinator.update_interval is None
         assert TEST_VIN not in coordinator.client._ev_sessions
 

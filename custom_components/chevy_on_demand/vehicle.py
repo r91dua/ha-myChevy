@@ -27,7 +27,7 @@ from .telemetry import (
     VehicleHealth,
     vehicle_health,
 )
-from .vehicle_details import vehicle_details
+from .vehicle_details import charging_permission, vehicle_details
 
 GARAGE_URL = f"https://{GM_HOST}/API-10278/mbff/garage-assets/v1/assets"
 DETAILS_URL = f"https://{GM_HOST}/API-10276/mbff/vehicle-details/v1"
@@ -251,6 +251,7 @@ class ControlSupport:
     details: dict = field(default_factory=dict, repr=False)
     missing_routes: tuple[str, ...] = ()
     charge_limit_route: str | None = None
+    ev_default_chrg: str = "unknown"
 
     def available_commands(self) -> dict[str, dict[str, str | list[str]]]:
         """List every eligible GM command, even when HA has no matching action."""
@@ -309,8 +310,8 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         if command not in EV_COMMAND_ACTIONS:
             routes += (_command_url(command, vin, legacy=True),)
         expected_routes.update(dict.fromkeys(aliases, routes))
-    # The catalog name and the command path can differ. Only a recognized
-    # path for the selected VIN can opt this request into the v3 transport.
+    # A matching v3 path is a capability marker only. The percentage
+    # control always uses GM One, as in the app's charge target screen.
     for name in (EV_TARGET_UPDATE, V3_TARGET):
         expected_routes[name] += (_v3_target_url(vin),)
     expected_routes[CABIN_START_COMMAND] = expected_routes[COMMAND_NAMES[Command.START][0]]
@@ -376,13 +377,16 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         cabin_routes = matches.get(CABIN_START_COMMAND)
         if (cabin_routes is not None or legacy_start) and _command_url(Command.START, vin, legacy=legacy_start) not in (cabin_routes or ()):
             unsupported.add(CABIN_START_COMMAND)
-    charge_limit_route = None
-    if support[Command.SET_LIMIT] == "eligible":
-        charge_limit_route = V3_TARGET if _v3_target_url(vin) in target_routes else GM_ONE_TARGET
+    permission = charging_permission(commands, vin)
+    # This entitlement belongs to the v3 client. Missing data does not
+    # establish a denial for GM One. Respect an explicit vehicle restriction.
+    if support[Command.SET_LIMIT] == "eligible" and permission == "disabled":
+        support[Command.SET_LIMIT] = "EV_DEFAULT_CHRG disabled"
+    charge_limit_route = GM_ONE_TARGET if support[Command.SET_LIMIT] == "eligible" else None
     return ControlSupport(
         support, catalog, tuple(sorted(unsupported)), tuple(legacy_actions),
         details=vehicle_details(response), missing_routes=tuple(sorted(missing)),
-        charge_limit_route=charge_limit_route,
+        charge_limit_route=charge_limit_route, ev_default_chrg=permission,
     )
 
 
@@ -393,6 +397,28 @@ class VehicleClient:
         self.auth = auth
         self._ev_sessions: dict[str, EVSession] = {}
         self._ev_pid = correlation_id()
+        self._ev_diagnostics: dict[str, dict[str, str | bool]] = {}
+
+    def ev_diagnostics(self, vin: str) -> dict[str, str | bool]:
+        """Keep the last session description available even after a 403."""
+        return self._ev_diagnostics.get(vin, {}).copy()
+
+    def _store_session(self, vin: str, session: EVSession) -> None:
+        self._ev_sessions[vin] = session
+        self._ev_diagnostics[vin] = session.diagnostics()
+
+    def _accept_ev_header(self, vin: str, session: EVSession, header: str | None) -> None:
+        """Apply only after validating the response against the original session."""
+        if header is None or self._ev_sessions.get(vin) is not session:
+            return
+        try:
+            updated = session.with_header(header)
+        except CloudError:
+            # A bad renewal must not discard a valid reading or cause a replay.
+            self._ev_sessions.pop(vin, None)
+            self._ev_diagnostics[vin] = {**session.diagnostics(), "ev_session_source": "invalid_header"}
+            return
+        self._store_session(vin, updated)
 
     def known_ev_id(self, vin: str) -> str | None:
         """Check an incoming vehicle ID without opening a session or making a request."""
@@ -493,7 +519,10 @@ class VehicleClient:
         if current and monotonic() < current.expires:
             return current
         # Generate once per session. Reads and writes must share the same context.
+        self._ev_sessions.pop(vin, None)
+        self._ev_diagnostics.pop(vin, None)
         sid = correlation_id()
+        metadata = ResponseMetadata()
         response = await request_json(
             self.auth.session,
             "POST",
@@ -501,10 +530,10 @@ class VehicleClient:
             EV_HOST,
             params=self._ev_params(vin, sid),
             data={"token": mobile_token, "vehicleVIN": vin},
-            stage="ev_session",
+            stage="ev_session", response_metadata=metadata,
         )
-        session = EVSession.from_response(response, vin, sid)
-        self._ev_sessions[vin] = session
+        session = EVSession.from_response(response, vin, sid, metadata.ev_token)
+        self._store_session(vin, session)
         return session
 
     async def metrics(self, vin: str, *, refresh: bool = False, request_id: str | None = None) -> Metrics:
@@ -525,6 +554,7 @@ class VehicleClient:
                     },
                     "timeout_seconds": 60,
                 }
+            metadata = ResponseMetadata()
             response = await request_json(
                 self.auth.session,
                 method,
@@ -532,7 +562,7 @@ class VehicleClient:
                 EV_HOST,
                 params={**self._ev_params(vin, session.sid), "vehicleId": vehicle_id, "varch": session.architecture},
                 headers={"x-gm-mobiletoken": mobile_token, "x-gm-token": session.token},
-                **request_options,
+                response_metadata=metadata, **request_options,
             )
         except CloudError as err:
             err.stage = err.stage or "charging"
@@ -543,7 +573,11 @@ class VehicleClient:
         if isinstance(records, list):
             for item in records:
                 if isinstance(item, dict) and item.get("vehicleId") == vehicle_id:
-                    return Metrics.from_record(item)
+                    metrics = Metrics.from_record(item)
+                    if metadata.ev_token is not None:
+                        _check_charging_response(response, vin, vehicle_id, request_id)
+                        self._accept_ev_header(vin, session, metadata.ev_token)
+                    return metrics
         raise CloudError(stage="charging", reason="unexpected_payload")
 
     async def send(
@@ -559,6 +593,8 @@ class VehicleClient:
         support = await self.capabilities(vin)
         if support.controls.get(command) == ROUTE_NOT_IMPLEMENTED:
             raise CloudError(reason="command_route_not_implemented")
+        if command == Command.SET_LIMIT and support.ev_default_chrg == "disabled":
+            raise CloudError(reason="charging_permission_disabled")
         if support.controls.get(command) != "eligible":
             raise CloudError(reason="command_not_eligible")
         if cabin_temperature_c is not None:
@@ -568,9 +604,8 @@ class VehicleClient:
                 raise CloudError(reason="cabin_temperature_not_eligible")
         token = await self._vehicle_token(vin)
         legacy = command in support.legacy_actions
-        v3_target = command == Command.SET_LIMIT and support.charge_limit_route == V3_TARGET
-        command_url = _v3_target_url(vin) if v3_target else _command_url(command, vin, legacy=legacy)
-        uses_ev_session = command in EV_COMMAND_ACTIONS and not v3_target
+        command_url = _command_url(command, vin, legacy=legacy)
+        uses_ev_session = command in EV_COMMAND_ACTIONS
         if uses_ev_session:
             session = await self._ev_session(token, vin)
             vehicle_id = session.vehicle_id
@@ -584,9 +619,11 @@ class VehicleClient:
                 )
             else:
                 body["noMetricsRefresh"] = "true"
+            metadata = ResponseMetadata()
             try:
                 response = await request_json(
                     self.auth.session, "POST", command_url, EV_HOST,
+                    response_metadata=metadata,
                     params={**self._ev_params(vin, session.sid), "varch": session.architecture},
                     headers={"x-gm-mobiletoken": token, "x-gm-token": session.token},
                     data=body, allow_empty=True, stage="ev_command", read_forbidden_code=command == Command.SET_LIMIT,
@@ -597,14 +634,11 @@ class VehicleClient:
                     self._ev_sessions.pop(vin, None)
                 raise
             receipt = _ev_receipt(response, body["clientRequestId"], vin, vehicle_id)
+            self._accept_ev_header(vin, session, metadata.ev_token)
         else:
             action = COMMAND_NAMES[command][0]
             body = None
-            if v3_target:
-                # The Android service takes a numeric targetChargeLevel. Its
-                # final JSON serialization is unverified. Never replay a write.
-                body = {"targetChargeLevel": level}
-            elif command == Command.CHARGE_NOW:
+            if command == Command.CHARGE_NOW:
                 body = {"chargeOverrideRequest": {"mode": "CHARGE_NOW"}}
             elif command == Command.START and cabin_temperature_c is not None:
                 body = {"cabinTemperature": cabin_temperature_c}
@@ -621,10 +655,10 @@ class VehicleClient:
                 self.auth.session, "POST", command_url, GM_HOST,
                 headers={**self._mobile_headers(token), "push-request": "allow"},
                 json={} if legacy and body is None else body, allow_empty=True, response_metadata=metadata,
-                stage="v3_target" if v3_target else "vehicle_command", read_forbidden_code=v3_target,
+                stage="vehicle_command",
             )
             receipt = CommandReceipt.from_response(response, command_url=command_url, location=metadata.location)
-            if v3_target or command == Command.CHARGE_NOW:
+            if command == Command.CHARGE_NOW:
                 receipt = _mobile_charging_receipt(receipt, response, vin, self.known_ev_id(vin))
         if receipt.status not in {CommandStatus.FAILED, CommandStatus.CANCELED} and (response.get("error") or response.get("errors")):
             raise CloudError(stage="ev_command" if uses_ev_session else "vehicle_command", reason="command_response_error")

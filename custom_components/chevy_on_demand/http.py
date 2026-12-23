@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import isfinite
@@ -29,6 +29,8 @@ OAUTH_ERRORS = {
 @dataclass
 class ResponseMetadata:
     location: str | None = None
+    # This transient field must never be attached to telemetry or persisted.
+    ev_token: str | None = field(default=None, repr=False)
 
 
 class AuthError(Exception):
@@ -151,6 +153,11 @@ async def request_json(
                     gm_error_code=gm_error_code,
                     stage=stage,
                 )
+            if host == EV_HOST and response_metadata is not None:
+                # aiohttp response headers are case insensitive. Reject ambiguous updates.
+                values = [value for key, value in response.headers.items() if key.lower() == "x-gm-token"]
+                if values:
+                    response_metadata.ev_token = values[0] if len(values) == 1 else ""
             if status == 202 and response_metadata is not None:
                 response_metadata.location = response.headers.get("Location")
             body = bytearray()
