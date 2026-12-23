@@ -312,6 +312,7 @@ async def test_0521_review_exposes_outside_active_contact_without_updating():
     assert review.catalog_details[TRIP] == {
         "status": "not_reported", "scope": "Vehicle", "category_enabled": False,
         "ha_contact": "matched", "ha_contact_enabled": False, "unique_contact_id": True,
+        "other_app_contacts": "some_enabled",
     }
     assert review.catalog_details["THEFT"]["status"] == "INACTIVE"
     assert review.catalog_details["THEFT"]["ha_contact"] == "missing"
@@ -345,3 +346,41 @@ def test_supplemental_details_never_hide_ambiguity(case):
         assert detail["unique_contact_id"] is False
     else:
         assert detail["status"] == "ambiguous"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("other", "expected"), [
+    (True, "some_enabled"), (False, "all_disabled"), (None, "unknown"), ("absent", "none_listed"),
+])
+async def test_0522_shared_categories_never_activate_even_if_no_other_contacts(other, expected):
+    full = directory("CHARGING", TRIP)
+    trip = full["NotificationTypes"][0]
+    trip["enabled"] = False
+    contacts = trip["ContactMechanisms"][0]["ContactMechanismDetails"]
+    if other == "absent":
+        contacts.pop(0)
+    else:
+        contacts[0]["receiveNotfn"] = other
+    theft = deepcopy(trip)
+    theft["code"] = "THEFT"
+    full["NotificationTypes"].append(theft)
+    active = {"NotificationTypes": full["NotificationTypes"][1:2]}
+    record = {"enrollment": {"policy": 3, "status": "no_changes", "categories": {
+        TRIP: "outside_active_list", "THEFT": "outside_active_list", "CHARGING": "enabled",
+    }}}
+    api = push_api.Notifications(SimpleNamespace(auth=SimpleNamespace(session=object(), device_id=DEVICE)), VIN)
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    review = Enrollment(receiver())
+    with patch.object(push_api, "request_json", AsyncMock(side_effect=[active, full])) as send:
+        await review.run(record, api, None)
+        assert [call.args[1] for call in send.await_args_list] == ["GET", "GET"]
+    assert review.read_only and review.confirmed == []
+    for code in (TRIP, "THEFT"):
+        detail = review.catalog_details[code]
+        assert detail["category_enabled"] is False and detail["ha_contact_enabled"] is True
+        assert detail["other_app_contacts"] == expected
+        assert review.categories[code] == "outside_active_list"
+    restored = Enrollment(receiver())
+    restored.restore(record)
+    assert review.summary() == restored.summary()
+    assert "private-phone-id" not in str(record) and "other-installation" not in str(record)

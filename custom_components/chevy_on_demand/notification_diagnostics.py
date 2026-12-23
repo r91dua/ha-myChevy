@@ -1,5 +1,6 @@
 """Fixed diagnostic fields for HA. Never save GM error text or a contact directory."""
 
+from .ev_contacts import ISSUES
 from .http import AuthError, CloudError
 
 EV_STAGES = (
@@ -9,9 +10,7 @@ EV_STAGES = (
 EV_REASONS = (
     "cooldown", "authorization", "transport", "http_error", "unexpected_error",
     "vehicle_not_authorized", "invalid_json", "unexpected_payload", "response_too_large", "missing_person_id",
-    "receiver_changed", "vehicle_mismatch", "person_mismatch", "device_mismatch",
-    "missing_contact_number", "contact_number_mismatch", "contact_value_mismatch",
-    "not_push", "multiple_contacts", "invalid_contacts", "malformed_row",
+    "receiver_changed", "vehicle_mismatch", "person_mismatch", "malformed_row", *ISSUES,
     "missing_success", "invalid_results", "no_known_alerts", "ev_preferences_failed",
     "readback_mismatch", "ev_login_failed", "ev_missing_vehicle", "ev_missing_token",
     "invalid_ev_session", "unexpected_vehicle", "ev_session_expired",
@@ -54,6 +53,7 @@ def safe_catalog_row(row):
         "status": ("ACTIVE", "INACTIVE", "not_reported", "unknown", "ambiguous"),
         "scope": ("Vehicle", "Customer", "unknown"),
         "ha_contact": ("matched", "missing", "ambiguous", "unverified"),
+        "other_app_contacts": ("some_enabled", "all_disabled", "unknown", "none_listed"),
     }
     result = {key: row[key] for key, allowed in labels.items() if row.get(key) in allowed}
     for key in ("category_enabled", "ha_contact_enabled", "unique_contact_id"):

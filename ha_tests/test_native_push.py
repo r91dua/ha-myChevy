@@ -1718,14 +1718,15 @@ async def test_upgrade_verified_enrollment_without_renewing_receiver(hass):
         await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_0521_diagnostic_upgrade_stays_read_only_across_reloads(hass):
+@pytest.mark.parametrize("policy", [2, 3])
+async def test_diagnostic_upgrade_stays_read_only_across_reloads(hass, policy):
     """A saved receiver gets a fresh snapshot once without replacing its registration."""
     with network() as net, patch.object(push.Notifications, "enable_contact", AsyncMock()) as edit:
         entry = await login(hass)
         await asyncio.wait_for(net.clients.get(), 2)
         storage = push.push_store(hass, entry)
         record = await storage.async_load()
-        record["enrollment"] = {"policy": 2, "status": "no_changes", "ev_status": "unavailable",
+        record["enrollment"] = {"policy": policy, "status": "no_changes", "ev_status": "unavailable",
                                 "categories": {"THEFT": "outside_active_list"}}
         await storage.async_save(record)
         active = push_api.Preferences(True, True, {"THEFT": "not_listed"})

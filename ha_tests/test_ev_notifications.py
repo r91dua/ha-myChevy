@@ -244,5 +244,99 @@ async def test_read_only_review_rejects_conflicting_contact_fields(field, value,
     with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
         await manager.run(previous_record(), client_api(), charging())
     assert send.await_count == 1 and send.await_args.args[1] == "GET"
-    assert manager.ev_alerts == {} and manager.ev_status == "unavailable"
+    assert manager.ev_status == "partial"
+    assert manager.ev_alerts[STARTED] == "unverified"
+    assert manager.ev_alerts["aborted"] == "enabled"
+    assert manager.ev_contact_checks[STARTED]["issue"] == reason
     assert manager.ev_error == {"stage": "contacts", "reason": reason}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["contactValue", "deviceId"])
+@pytest.mark.parametrize("number", [812345, "812345", None])
+async def test_0522_review_matches_uuid_on_same_contact_only(key, number):
+    response = settings()
+    contact = response["results"][0]["contacts"][0]
+    contact.update(contactNumber=number, **{key: DEVICE.upper()})
+    manager = enrollment()
+    record = previous_record()
+    record["enrollment"]["policy"] = 3
+    prefs = Preferences(True, True, {"CHARGING": "enabled"}, {"CHARGING": 812345})
+    with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
+        await manager.run(record, client_api(), prefs)
+        assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.read_only and manager.ev_status == "checked" and manager.ev_error == {}
+    assert manager.ev_alerts[STARTED] == "disabled" and not manager.ev_confirmed
+    check = manager.ev_contact_checks[STARTED]
+    assert check["matched_by"] == ("contact_value" if key == "contactValue" else "device_id")
+    if number is not None:
+        assert check["number_matches_charging_id"] is True
+    assert not needs_enrollment(record)
+    restored = enrollment()
+    restored.restore(record)
+    assert manager.summary() == restored.summary()
+    for value in ("812345", DEVICE, DEVICE.upper(), PERSON, CAR, VIN):
+        assert value not in str((record, restored.summary(), manager.push.store.async_save.await_args))
+    with pytest.raises(CloudError):
+        alerts.alert_states(response, (PERSON, CAR, DEVICE), VIN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other_uuid", "directory_id", "phone", "mixed", "conflict", "duplicate"])
+async def test_no_device_proof_never_reports_contact_delivery(case):
+    response = settings()
+    row = response["results"][0]
+    phone = str(uuid4())
+    contact = row["contacts"][0]
+    contact["contactNumber"] = 812345
+    if case == "other_uuid":
+        contact.update(contactNumber=phone, contactValue=DEVICE)
+    elif case == "phone":
+        contact["contactValue"] = phone
+    elif case == "mixed":
+        contact["contactValue"] = DEVICE
+        row["contacts"].append({"contactNumber": phone, "isEnabled": True})
+    elif case == "conflict":
+        contact.update(contactValue=DEVICE, deviceId=phone)
+    elif case == "duplicate":
+        contact["contactValue"] = DEVICE
+        response["results"].append(row)
+    manager = enrollment()
+    record = previous_record()
+    record["enrollment"]["policy"] = 3
+    prefs = Preferences(True, True, {"CHARGING": "enabled"}, {"CHARGING": "812345"})
+    with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
+        await manager.run(record, client_api(), prefs)
+        assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.ev_status == "partial"
+    assert manager.ev_alerts[STARTED] in ("unverified", "ambiguous")
+    assert manager.ev_alerts["aborted"] == "enabled"
+    assert manager.ev_contact_checks[STARTED]["issue"] == manager.ev_error["reason"]
+    assert phone not in str(record) and "812345" not in str(record)
+    if case == "directory_id":
+        assert manager.ev_contact_checks[STARTED]["number_matches_charging_id"] is True
+
+
+@pytest.mark.asyncio
+async def test_all_contacts_unverified_and_restore_filters_details():
+    response = settings()
+    for row in response["results"]:
+        row["contacts"][0]["contactNumber"] = 924681
+    manager = enrollment()
+    record = previous_record()
+    record["enrollment"]["policy"] = 3
+    with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
+        await manager.run(record, client_api(), charging())
+        assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.ev_status == "unavailable" and manager.ev_alerts == {}
+    assert manager.ev_contact_checks[STARTED]["contact_number"] == "numeric"
+    assert manager.ev_contact_checks[STARTED]["contact_value"] == "missing"
+    assert manager.ev_contact_checks[STARTED]["matched_by"] == "none"
+    assert "924681" not in str(record)
+    checks = record["enrollment"]["ev_contact_checks"]
+    checks["private-label"] = {"issue": "multiple_contacts"}
+    checks[STARTED].update(contact_number=DEVICE, issue=PERSON, arbitrary=CAR, number_matches_charging_id=VIN)
+    restored = enrollment()
+    restored.restore(record)
+    for private in (DEVICE, PERSON, VIN, CAR, "private-label"):
+        assert private not in str(restored.summary())

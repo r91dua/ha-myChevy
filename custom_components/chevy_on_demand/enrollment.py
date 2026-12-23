@@ -2,6 +2,7 @@
 
 from contextlib import suppress
 
+from .ev_contacts import safe_checks
 from .ev_notifications import AUTO_ALERTS, EV_ALERTS, EV_STATES, EVNotifications
 from .http import CloudError
 from .notification_diagnostics import ev_failure, safe_catalog_row, safe_ev_error
@@ -12,17 +13,17 @@ OUTCOMES = (
     "unavailable", "cooldown", "not_listed",
 )
 
-PREVIOUS_POLICY = 2  # 0.5.21 stored this marker even if the EV lookup failed.
-POLICY = 3
-EV_OUTCOMES = ("checked", "not_checked", "unavailable", "verified", "no_changes", "unverified", "interrupted")
+READ_ONLY_UPGRADES = (2, 3)  # 0.5.21 and 0.5.22
+POLICY = 4
+EV_OUTCOMES = ("partial", "checked", "not_checked", "unavailable", "verified", "no_changes", "unverified", "interrupted")
 
 
 def needs_enrollment(record):
-    """A successful 0.5.21 installation gets one read-only review."""
+    """A completed prior policy gets one read-only review."""
     if "enrollment" not in record:
         return True
     old = record["enrollment"]
-    return (isinstance(old, dict) and ("policy" not in old or old["policy"] == PREVIOUS_POLICY)
+    return (isinstance(old, dict) and ("policy" not in old or old["policy"] in READ_ONLY_UPGRADES)
             and old.get("status") in ("verified", "no_changes")
             and isinstance(old.get("categories"), dict))
 
@@ -46,6 +47,7 @@ class Enrollment:
         self.contact_flags = {}
         self.confirmed = []
         self.ev_alerts = {}
+        self.ev_contact_checks = {}
         self.ev_status = "not_checked"
         self.ev_confirmed = []
         self.catalog = "active_only"
@@ -77,6 +79,7 @@ class Enrollment:
             if isinstance(flags, dict) and type(flags.get(code)) is bool
         }
         self.scopes = _labels(saved.get("scopes"), CATEGORIES, SCOPES)
+        self.ev_contact_checks = safe_checks(saved.get("ev_contact_checks"), EV_ALERTS)
         self.ev_alerts = _labels(saved.get("ev_alerts"), EV_ALERTS, EV_STATES)
         if saved.get("ev_status") in EV_OUTCOMES:
             self.ev_status = saved["ev_status"]
@@ -96,6 +99,7 @@ class Enrollment:
             "categories": dict(self.categories), "confirmed": list(self.confirmed),
             "ha_contact_enabled": dict(self.contact_flags),
             "scopes": dict(self.scopes), "catalog": self.catalog,
+            "ev_contact_checks": safe_checks(self.ev_contact_checks, EV_ALERTS),
             "ev_status": self.ev_status, "ev_alerts": dict(self.ev_alerts),
             "ev_confirmed": list(self.ev_confirmed),
         }
@@ -126,12 +130,12 @@ class Enrollment:
         if not prefs.present:
             return "not_listed"
         if self.read_only:
-            # No registration or preference changes during a 0.5.21 diagnostic
+            # No registration or preference changes during a diagnostic
             # upgrade. Check the wider catalog before an EV error can trigger cooldown.
             if "not_listed" in prefs.states.values():
                 await self._check_missing(api, prefs)
             if self.push.coordinator.is_electric is True:
-                await self._ev_pass(record, api)
+                await self._ev_pass(record, api, charging_id=prefs.ids.get("CHARGING"))
             return "no_changes"
 
         # A policy upgrade can address previously skipped types only. Never
@@ -192,9 +196,22 @@ class Enrollment:
                 if code in listing.details:
                     self.catalog_details[code] = safe_catalog_row(listing.details[code])
 
-    async def _ev_pass(self, record, api):
+    def _review_result(self, checks):
+        self.ev_contact_checks = safe_checks(checks, EV_ALERTS)
+        issue = next((row["issue"] for row in self.ev_contact_checks.values() if "issue" in row), None)
+        if not issue:
+            self.ev_status = "checked"
+            return
+        self.ev_error = {"stage": "contacts", "reason": issue}
+        if any(state in ("enabled", "disabled") for state in self.ev_alerts.values()):
+            self.ev_status = "partial"
+        else:
+            self.ev_alerts = {}
+            self.ev_status = "unavailable"
+
+    async def _ev_pass(self, record, api, *, charging_id=None):
         coordinator = self.push.coordinator
-        alerts = EVNotifications(api, read_only=self.read_only)
+        alerts = EVNotifications(api, read_only=self.read_only, charging_id=charging_id)
         self.ev_status = "unavailable"
         try:
             # Serialize each read or write/readback pair with vehicle commands.
@@ -205,7 +222,7 @@ class Enrollment:
                     return
                 self.ev_alerts = await alerts.lookup()
             if self.read_only:
-                self.ev_status = "checked"
+                self._review_result(alerts.checks)
                 return
             for code in AUTO_ALERTS:
                 if self.ev_alerts.get(code) != "disabled":
@@ -239,7 +256,7 @@ class Enrollment:
     async def run(self, record, api, prefs):
         """Stop on the first uncertainty. Do not disable push or try to roll back phones."""
         self._reset()
-        self.read_only = record.get("enrollment", {}).get("policy") == PREVIOUS_POLICY
+        self.read_only = record.get("enrollment", {}).get("policy") in READ_ONLY_UPGRADES
         self.set_status("checking")
         try:
             outcome = await self._apply(record, api, prefs)

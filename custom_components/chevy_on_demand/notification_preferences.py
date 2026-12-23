@@ -100,6 +100,16 @@ def _status(category):
     return values[0] if values[0] in ("ACTIVE", "INACTIVE") else "unknown"
 
 
+def _other_app_flags(code, others):
+    """A shared activation could reach other app contacts. Never identify them."""
+    flags = [flag for category, channel, _, _, _, flag in others if category == code and channel == APP]
+    if not flags:
+        return "none_listed"
+    if True in flags:
+        return "some_enabled"
+    return "unknown" if None in flags else "all_disabled"
+
+
 def _catalog_detail(category, contacts, scope, other_ids, vin):
     """Keep the shared switch separate from HA's own flag and contact availability."""
     detail = {
@@ -192,6 +202,8 @@ def preferences(data, device, vin, profile):
             flags[code] = contacts[0][1]
         scope = _scope(rows[0], vin)
         details[code] = _catalog_detail(rows[0], contacts, scope, other_ids, vin)
+        if code in ("TRIP_INSIGHT_INDIV", "THEFT") and scope == "Vehicle":
+            details[code]["other_app_contacts"] = _other_app_flags(code, others)
         if scope:
             scopes[code] = scope
         states[code] = _state(rows[0], contacts, scope, other_ids)
