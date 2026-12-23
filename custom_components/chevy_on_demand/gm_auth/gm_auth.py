@@ -41,6 +41,16 @@ from .constants import (
 SaveToken = Callable[[str], Awaitable[None]]
 
 
+def _priv_scope_label(scope: object) -> str:
+    """Report only an exact grant in the exchange response, never requested scopes."""
+    # Missing or ambiguous metadata is not evidence that GM withheld a grant.
+    if not isinstance(scope, str) or not scope.isascii() or not scope.isprintable():
+        return "unknown"
+    if not scope.strip() or any(char in scope for char in (',', '"', '\\')):
+        return "unknown"
+    return "present" if "priv" in scope.split() else "absent"
+
+
 @dataclass
 class BrowserAttempt:
     """In-memory PKCE challenge bound to one Home Assistant flow."""
@@ -117,6 +127,7 @@ class GMAuth:
         self._lock = asyncio.Lock()
         self._gm_token = ""
         self._gm_expires = 0.0
+        self._gm_priv_scope = "unknown"
         self.authorized_vins: list[str] = []
         self._ms_token = ""
         self._ms_expires = 0.0
@@ -243,12 +254,20 @@ class GMAuth:
         )
         await self._accept(tokens, nonce=attempt.nonce)
 
+    @property
+    def gm_priv_scope(self) -> str:
+        """Describe the current GM token for display only. Never authorize a request here."""
+        if self._revoked or not self._gm_token or time.monotonic() >= self._gm_expires:
+            return "unknown"
+        return self._gm_priv_scope
+
     async def reject_access_token(self, token: str, *, reauth_required: bool = False) -> None:
         """Discard the bearer GM rejected while preserving a concurrent renewal."""
         async with self._lock:
             if self._gm_token == token:
                 self._gm_token = ""
                 self._gm_expires = 0.0
+                self._gm_priv_scope = "unknown"
                 self.authorized_vins = []
                 if reauth_required:
                     self._revoked = True
@@ -269,6 +288,8 @@ class GMAuth:
                 await self._persist()
                 if now + 60 < self._gm_expires:
                     return self._gm_token
+                # A failed renewal must not leave the previous grant on display.
+                self._gm_priv_scope = "unknown"
                 if time.time() + 60 >= self._ms_expires:
                     if not self.refresh_token:
                         raise AuthError
@@ -349,6 +370,7 @@ class GMAuth:
         self.authorized_vins = list(dict.fromkeys(vins))
         self._gm_token = token
         self._gm_expires = time.monotonic() + lifetime
+        self._gm_priv_scope = _priv_scope_label(result.get("scope"))
         return token
 
     async def notification_identity(self, bearer: str) -> tuple[str, str]:
@@ -380,5 +402,6 @@ class GMAuth:
         async with self._lock:
             self._revoked = True
             self.refresh_token = self._ms_token = self._gm_token = ""
+            self._gm_priv_scope = "unknown"
             self.save = None
             await delete()

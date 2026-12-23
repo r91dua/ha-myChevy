@@ -24,6 +24,10 @@ Disabling capture removes saved payloads from notification history. Selected veh
 
 The integration requests private file permissions and atomic writes for its HA stores. This does not encrypt the contents. Protect the entire HA config directory, including `.storage`, and secure your backups. Do not run two copies of a restored receiver.
 
+## GM mobile scope diagnostic
+
+The GM command catalog exposes only `present`, `absent` or `unknown` for `gm_priv_scope`. HA history may retain these labels. The integration keeps the label in memory and excludes it from the vehicle snapshot and token store. It never logs or saves the raw response scope for this diagnostic. The label has no role in authorization.
+
 ## GM One EV sessions
 
 Only the GM One HTTPS origin can supply EV session updates. The integration keeps these tokens in memory and excludes them from response metadata representations, HA sensor attributes and stored snapshots. Local JWT expiry parsing only determines when to discard a cached session. It never grants access. The command catalog shows a fixed permission status, session source, expiry method and change flag. The EV session labels clear on reload. The selected VIN is matched before discarding permission record identifiers.

@@ -166,13 +166,16 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 | Attribute | Meaning |
 | --- | --- |
 | `charge_limit_route` | `performSetChargingSettings` when the target is available. An empty value means HA has no eligible route. |
+| `gm_priv_scope` | `present` if GM listed the exact `priv` scope in the mobile token exchange, `absent` if a readable list omitted it, or `unknown` if no usable list is available. |
 | `ev_default_chrg` | `enabled`, `disabled` or `unknown` for the selected vehicle. An explicit denial blocks a target change. Missing data leaves the normal GM One eligibility checks in place. |
 | `ev_session_source` | `header` when GM supplied a session header, `body` for a login-body token, or `invalid_header` if HA discarded an unusable update. |
 | `ev_session_expiry` | `jwt` uses the token's expiry with a 30-second margin. `fallback` uses 30 minutes when no expiry is available. |
 | `ev_session_expiry_format` | On a recognized JWT expiry, shows `seconds`, `milliseconds`, `seconds_string` or `milliseconds_string`. The label describes the last accepted expiry without exposing the token or its timestamp. |
 | `ev_session_rotated` | True if the session header differed from the login body or a later response changed the token during this session. |
 
-Session fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
+In 0.5.18, `gm_priv_scope` describes the mobile token at the last catalog update. It can be `unknown` after a restart until a normal token exchange completes. This label cannot establish permission to change a particular vehicle's charge limit or explain a 403 on its own. You can check it with **Read vehicle data** alone.
+
+The `ev_session_*` fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
 
 If **Read vehicle data status** is **Partial**, check its `detail` attribute and **Vehicle data status** → `cached_sources`. If charging is cached, the displayed target and battery level may be old. A connected push receiver does not confirm that the EV session opened.
 

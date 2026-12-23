@@ -446,6 +446,78 @@ async def test_session_failure_on_read_and_limit_stops_before_write(
         assert "private fixture" not in repr(coordinator.data.as_cache())
 
 
+async def test_command_catalog_reports_only_current_exchange_scope(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
+    )
+    entry.add_to_hass(hass)
+    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+
+    def exchange(scope):
+        # The token itself always mentions priv. Only the response scope should count.
+        token = jwt.encode({"vehs": [{"vin": TEST_VIN}], "scope": "priv"}, token_bytes(32), algorithm="HS256")
+        response = {"access_token": token, "expires_in": 3600}
+        if scope is not None:
+            response["scope"] = scope
+        return response
+
+    first = exchange("fixture-private-scope priv")
+    second = exchange("fixture-private-scope")
+    with (
+        patch("custom_components.chevy_on_demand.token_store", return_value=store),
+        patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json",
+              side_effect=[first, second, exchange(None), first, CloudError(503)]) as request,
+        patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
+        patch.object(VehicleClient, "metrics", AsyncMock(return_value=Metrics.from_record({"soc": 73}))),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport())),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        auth = coordinator.client.auth
+        auth._ms_expires = time() + 3600
+        registry = er.async_get(hass)
+        catalog_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
+
+        def check_catalog(expected):
+            attrs = hass.states.get(catalog_id).attributes
+            assert attrs["gm_priv_scope"] == expected
+            assert "fixture-private-scope" not in repr(attrs)
+            assert first["access_token"] not in repr(attrs)
+            assert "gm_priv_scope" not in repr(coordinator.data.as_cache())
+            assert "fixture-private-scope" not in repr(coordinator.data.as_cache())
+
+        assert auth.gm_priv_scope == "unknown"
+        assert await coordinator.async_read_now() == "Completed"
+        check_catalog("present")
+        assert await coordinator.async_read_now() == "Completed"
+        request.assert_awaited_once()
+        assert request.await_args.kwargs["data"]["scope"] == "onstar gmoc user msso"
+
+        auth._gm_expires = monotonic() - 1
+        assert auth.gm_priv_scope == "unknown"
+        await coordinator.async_read_now()
+        await auth.reject_access_token(first["access_token"])
+        check_catalog("absent")
+        assert auth.gm_priv_scope == "absent"
+        await auth.reject_access_token(second["access_token"])
+        assert auth.gm_priv_scope == "unknown"
+        await coordinator.async_read_now()
+        check_catalog("unknown")
+        auth._gm_expires = monotonic() + 30
+        await coordinator.async_read_now()
+        check_catalog("present")
+        auth._gm_expires = monotonic() + 30
+        with pytest.raises(CloudError):
+            await auth.access_token()
+        assert auth.gm_priv_scope == "unknown"
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        check_catalog("unknown")
+        assert request.await_count == 5
+
+
 async def test_millisecond_string_session_refreshes_cached_charging_in_ha(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,

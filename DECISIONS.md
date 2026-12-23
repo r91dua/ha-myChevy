@@ -60,6 +60,12 @@ The test Equinox reported an unrecognized expiry format on 0.5.16. This pinpoint
 
 Use positive seconds below 10 billion and 13-digit milliseconds. Reject ambiguous magnitudes, non-finite values, booleans and malformed strings. Only a missing claim or opaque token uses the existing 30-minute fallback. Convert to seconds before applying the 30-second margin and scheduling expiry on the monotonic clock. Keep the next-operation renewal behavior and avoid replaying requests.
 
+## Report the GM mobile token scope in 0.5.18
+
+On the test Equinox, 0.5.17 restored charging reads using a millisecond expiry. GM still rejected the charge-limit submission with HTTP 403. The Android EV connection flow checks for `priv` in the mobile session. The denial does not identify which check failed.
+
+Read only the `scope` field returned by a successful GM mobile token exchange. Check for an exact, case-sensitive `priv` entry. Missing, empty or malformed scope data stays unknown. Never infer a grant from requested scopes, JWT claims, command eligibility or a previous session. Keep the label separate from vehicle permissions. It must never enable a command, change the requested scopes or cause a new exchange or retry.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

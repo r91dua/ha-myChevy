@@ -8,11 +8,29 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.chevy_on_demand import DOMAIN, async_setup_entry
 from custom_components.chevy_on_demand.gm_auth import BrowserAttempt
+from custom_components.chevy_on_demand.gm_auth.gm_auth import _priv_scope_label
 from custom_components.chevy_on_demand.gm_auth.constants import AUTH_REDIRECT_URI
 from custom_components.chevy_on_demand.http import AuthError
 from custom_components.chevy_on_demand.storage import (
     account_key, history_store, push_store, snapshot_store, token_store,
 )
+
+
+@pytest.mark.parametrize(("scope", "expected"), [
+    ("priv", "present"),
+    ("  onstar  priv user ", "present"),
+    ("privileged notpriv foo:priv PRIV", "absent"),
+    ("onstar gmoc user msso", "absent"),
+    (None, "unknown"),
+    ("  ", "unknown"),
+    (["priv"], "unknown"),
+    ({"priv": True}, "unknown"),
+    ("priv,onstar", "unknown"),
+    ("priv\nuser", "unknown"),
+    ('"priv"', "unknown"),
+])
+def test_priv_scope_requires_an_exact_grant(scope, expected):
+    assert _priv_scope_label(scope) == expected
 
 
 @pytest.mark.parametrize("field", ["access_token", "id_token", "refresh_token", "code", "state"])
