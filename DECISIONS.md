@@ -151,3 +151,9 @@ Start a fresh comparison at each ordinary mobile exchange. Replace the privilege
 On the test Equinox, GM reported `onstar gmoc user` for the ordinary exchange and added `priv` for the upgrade. Both responses omitted the requested `msso`. The 0.5.25 check incorrectly treated that omission as a lost permission. The revised comparison has offline coverage only.
 
 Keep the existing requests. Require the selected vehicle, a usable lifetime, an exact `priv` grant and every permission in the current token's exchange response. Compare case-sensitive sets under the account lock, including any names omitted from the filtered diagnostic lists. Never substitute the requested list, JWT claims or the catalog for the response. When the ordinary grant is unreadable, stop before requesting an upgrade. A failed comparison preserves the current token and EV session. Clear the in-memory grant on renewal, rejection and removal. A successful upgrade keeps the shared-token behavior introduced in 0.5.25.
+
+## Describe incoming Firebase events in 0.5.28
+
+The test Equinox delivered an EV response and a lock subscription response. Android 8.24.0 also recognizes routes and codes for other messages. A route can identify a screen without identifying a particular event. A preference name alone cannot prove a subscription or delivery.
+
+Keep the five explicit Firebase labels separate from classification and command validation. Use fixed names on receipt and restore, mark unfamiliar values as `unknown` and omit missing fields. Prefer the data envelope and never search message text or nested results for these labels. Preserve existing history without replay or backfill. Do not change enrollment, the automation event, polling or HTTP history to add diagnostic labels.

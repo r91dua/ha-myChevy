@@ -21,7 +21,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | EV contact comparison and diagnostic filtering | `ev_contacts.py` compares the identifiers on one returned contact. Only the read-only path can use these comparisons. |
 | Device-filtered GM One charging preference reads, form updates and verification | `ev_notifications.py` with the same EV session and coordinator request lock as vehicle reads |
 | Google enrollment, GM registration, decoding and listener lifecycle | `google_receiver.py`, `push_api.py`, `push_client.py` and `push.py` |
-| Notification classification, diagnostic filtering and bounded history | `notifications.py`, `payload.py` and `notification_history.py` |
+| Notification classification, Firebase history labels, optional payload copies and bounded history | `notifications.py`, `firebase_details.py`, `payload.py` and `notification_history.py` |
 | EV fields, health diagnostics and cache serialization | `ev_metrics.py`, `telemetry.py` and `snapshot.py` |
 | Display and actions | HA platform modules such as `sensor.py`, `device_tracker.py` and `button.py`, with `units.py` and `controls.py` |
 

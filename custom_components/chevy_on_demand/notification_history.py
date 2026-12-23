@@ -9,6 +9,7 @@ import re
 from homeassistant.exceptions import HomeAssistantError
 
 from .ev_push import authorization_code
+from .firebase_details import firebase_details, restore_details
 from .notifications import EV_TYPES
 from .payload import captured_payload, firebase_payload
 from .storage import history_store
@@ -34,10 +35,13 @@ class Notification:
     command: str | None = None
     command_status: str | None = None
     gm_error_code: int | None = None
+    details: dict[str, str] = field(default_factory=dict)
 
     def stored(self):
         """Exclude the optional field entirely when capture is disabled."""
         row = asdict(self)
+        if not self.details:
+            del row["details"]
         if self.payload is None:
             del row["payload"]
         elif self.source == "firebase":
@@ -65,6 +69,7 @@ class Notification:
             "refresh_result": self.refresh_result,
             "refresh_triggered": self.refresh_result in ATTEMPTED,
         }
+        row.update(self.details)
         if self.payload is not None:
             row["payload"] = self.payload
         if self.telemetry_result is not None:
@@ -86,7 +91,10 @@ class Notification:
             fields = dict(data)
             saved = fields.pop("payload", None)
             full_firebase = fields.pop("full_firebase", False) is True
+            details = fields.pop("details", None)
             item = cls(**fields)
+            if item.source == "firebase":
+                item.details = restore_details(details)
             item.gm_error_code = authorization_code(item.gm_error_code) if item.command_status == CommandStatus.FAILED else None
             if save_payloads:
                 if item.source == "firebase" and full_firebase:
@@ -136,6 +144,8 @@ class NotificationHistory:
                 item = Notification.restore(row, save_payloads=self.save_payloads)
                 if item is not None:
                     self.records.append(item)
+                if isinstance(row, dict) and "details" in row:
+                    rewrite |= item is None or row["details"] != item.details
                 if isinstance(row, dict) and "payload" in row:
                     # Reapply current privacy rules after a restore or interrupted opt-out.
                     rewrite |= item is None or item.payload is None or row["payload"] != item.payload
@@ -177,7 +187,11 @@ class NotificationHistory:
 
     def add(self, item, payload=None):
         if not self._closed:
-            capture = firebase_payload if item.source == "firebase" else captured_payload
+            if item.source == "firebase":
+                item.details = firebase_details(payload)
+                capture = firebase_payload
+            else:
+                capture = captured_payload
             item.payload = capture(payload) if self.save_payloads else None
             self.records.appendleft(item)
             self._publish()

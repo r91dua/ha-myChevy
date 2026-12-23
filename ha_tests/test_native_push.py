@@ -397,6 +397,97 @@ async def set_capture(hass, entry, enabled):
     assert entry.options[CONF_SAVE_PAYLOADS] is enabled
 
 
+@pytest.mark.parametrize("capture", [False, True])
+async def test_firebase_history_details_are_passive_and_survive_opt_out(hass, capture):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        entity = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
+
+        def rows():
+            return hass.states.get(entity).attributes["notifications"]
+
+        trip = {"data": {
+            "vin": VIN, "eventCode": "PRIVATE_CODE", "serviceCode": "TRIP_INSIGHT_INDIV",
+            "routeTo": "TripHistoryDetails", "driveSessionId": "private-trip", "type": VIN,
+            "messageId": "private-message", "url": "https://example.invalid/private",
+        }}
+        theft = {"data": {
+            "vin": VIN[:-1] + "5", "eventCode": "THEFT_ALARM", "serviceCode": "THEFT",
+            "routeTo": "Dashboard", "notificationType": "THEFT", "body": "private-text",
+        }}
+        listener.callback(trip, "one", None)
+        listener.callback(theft, "two", None)
+        await hass.async_block_till_done()
+        alarm, journey = rows()
+        assert alarm["event_code"] == "THEFT_ALARM" and alarm["service_code"] == "THEFT"
+        assert alarm["notification_type"] == "THEFT" and alarm["vehicle_match"] == "other"
+        assert journey["event_code"] == journey["message_type"] == "unknown"
+        assert journey["route_to"] == "TripHistoryDetails" and journey["vehicle_match"] == "matched"
+        assert journey["service_code"] == "TRIP_INSIGHT_INDIV"
+        assert all(row["kind"] == "other" and not row["refresh_triggered"] for row in rows())
+        assert journey.get("payload") == (trip if capture else None)
+        assert alarm.get("payload") == (theft if capture else None)
+        assert len(events) == 2
+        assert all(set(event.data) == {"kind", "vehicle_match", "alert_type", "entity_id", "config_entry_id"}
+                   for event in events)
+        assert entry.runtime_data.command_result is None
+        if capture:
+            await set_capture(hass, entry, False)
+        expected = [{k: v for k, v in row.items() if k != "payload"} for row in (alarm, journey)]
+        assert rows() == expected
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        listener.callback(trip, "one", None)
+        assert rows() == expected and len(events) == 2
+        saved = await history_store(hass, entry).async_load()
+        for private in (VIN, VIN[:-1] + "5", "private", "PRIVATE_CODE", "https://", "driveSessionId"):
+            assert private not in str((saved, rows(), [event.data for event in events]))
+        net.register.assert_awaited_once()
+        net.unregister.assert_not_awaited()
+        assert net.lookup.await_count == 2
+        net.reads.assert_awaited_once_with(VIN)
+
+
+@pytest.mark.parametrize("code", [
+    "BOUNDARY_ALERT", "RIB_SUCCESS_SILENT", "UNRIB_FAILURE", "DKS_PAIRING_NOTFN",
+    "AUTO_RETRY_INPROGRESS", "DIGITAL_KEY_UPDATE_NOTFN", "REQUEST_ACCOUNT_AND_VEHICLE_DATA",
+    "VSMS_OTA_UPDATE_SUCCESS_INSTALL", "HEMS_SCHEDULE_CONFLICT",
+])
+async def test_firebase_details_require_explicit_fields(code):
+    from custom_components.chevy_on_demand.firebase_details import firebase_details
+
+    payload = {"eventCode": "THEFT_ALARM", "data": {"eventCode": code, "routeTo": ["private"]},
+               "notification": {"notificationType": "plugin", "body": "TripHistoryMonthly"}}
+    assert firebase_details(payload) == {
+        "event_code": code, "route_to": "unknown", "notification_type": "plugin",
+    }
+    assert firebase_details({"body": code, "data": {"nested": {"eventCode": code}}}) == {}
+    assert firebase_details({"data": None, "routeTo": "OtaSoftware"}) == {"route_to": "OtaSoftware"}
+
+
+async def test_restore_filters_firebase_details_and_keeps_status_separate(hass):
+    from custom_components.chevy_on_demand.notification_history import NotificationHistory
+
+    history = NotificationHistory(hass, SimpleNamespace(entry_id="demo"), "test")
+    row = dict(received_at="2026-01-01T00:00:00+00:00", alert_type=None,
+               kind="other", vehicle_match="matched", refresh_result="not_applicable")
+    details = {"event_code": "THEFT_ALARM", "service_code": ["private"], "route_to": VIN,
+               "payload": {"secret": "private"}, "kind": "command_response"}
+    await history.store.async_save({"vehicle": "test", "records": [
+        {**row, "details": details}, {**row, "details": details, "source": "status_poll"}, row,
+    ]})
+    await history.async_load()
+    firebase, status, legacy = [item.public() for item in history.records]
+    assert firebase["event_code"] == "THEFT_ALARM" and firebase["kind"] == "other"
+    assert firebase["route_to"] == firebase["service_code"] == "unknown"
+    assert "payload" not in firebase and "event_code" not in status and "event_code" not in legacy
+    stored = await history.store.async_load()
+    assert "private" not in str(stored) and VIN not in str(stored)
+    assert "details" not in stored["records"][1]
+
+
 async def test_payload_opt_in_reload_and_opt_out(hass, caplog):
     with network() as net:
         events = async_capture_events(hass, push.EVENT)
@@ -688,6 +779,7 @@ async def test_direct_ev_push_updates_entities_and_persists_without_extra_reads(
         assert coordinator.update_interval is None
         assert len(events) == 1 and "payload" not in events[0].data and "test-car" not in str(events[0].data)
         row = state("notification_history").attributes["notifications"][0]
+        assert row["event_code"] == "EV_COMMAND_RESPONSE" and row["service_code"] == "SILENT_PUSH"
         assert row["telemetry_result"] == "applied" and not row["refresh_triggered"]
         assert ("payload" in row) is capture
         assert state("notification_history").attributes["payload_capture_enabled"] is capture
@@ -1319,6 +1411,8 @@ async def test_subscription_completes_all_controls_without_a_read(hass, command,
         assert hass.states.get(entity).state == owner.command_result
         history = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_history")
         row = hass.states.get(history).attributes["notifications"][0]
+        assert row["event_code"] == "SUBS_NOTFN" and row["service_code"] == "SILENT_PUSH"
+        assert row["route_to"] == "Dashboard" and row["message_type"] == action
         assert row["kind"] == "command_response" and row["command"] == command.value
         assert row["command_status"] == CommandStatus.COMPLETED.value
         assert not row["refresh_triggered"] and row.get("payload") == (delivery if capture else None)

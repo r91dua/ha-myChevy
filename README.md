@@ -92,6 +92,24 @@ With push enabled, the integration registers its own receiver in the background 
 - **Notification history** counts up to 50 notifications. Its `notifications` attribute lists the newest first, including receipt time, alert type, vehicle match and read outcome. It survives normal restarts and reauthentication. Only new deliveries are recorded.
 - Listen for `chevy_push_received` in **Developer Tools → Events**. Recognized labels include charging started, completed and interrupted. GM decides which messages are sent. Use these as hints and check the readings before acting.
 
+### Firebase event details in 0.5.28
+
+Leave **Save notification payloads** off and expand **Diagnostic → Notification history → notifications**. New Firebase entries show the following fields when GM supplies them. Older entries keep their original summaries.
+
+| History field | GM field | Example |
+| --- | --- | --- |
+| `event_code` | `eventCode` | `EV_COMMAND_RESPONSE` or `SUBS_NOTFN` |
+| `service_code` | `serviceCode` | `SILENT_PUSH` |
+| `route_to` | `routeTo` | `Dashboard` or `TripHistoryDetails` |
+| `message_type` | `type` | `lockDoor` |
+| `notification_type` | `notificationType` | `charging.started` |
+
+An unfamiliar value appears as `unknown`. Only recognized labels survive with capture off. Turning capture off clears saved payloads and keeps the labels across restarts. Anyone with access to the sensor may see the type and time of a trip or security alert.
+
+To test, press **Refresh EV telemetry** once and look for a new `source: firebase` entry with `event_code: EV_COMMAND_RESPONSE`. After a normal drive, check for an additional entry such as `route_to: TripHistoryDetails`. Trip, theft, boundary, software update and other app labels have simulated coverage only. A message can still have `kind: other`. Check `vehicle_match` before interpreting it.
+
+These labels describe incoming messages only. They add no subscriptions, notification preference edits, polling, command confirmations or changes to the `chevy_push_received` event. GM determines which alerts reach each receiver.
+
 ### Automatic notification enrollment
 
 **Upgrading to 0.5.24 from 0.5.21 through 0.5.23 with push enabled** runs a one-time, read-only review for receivers that finished enrollment with `verified` or `no_changes`. Keep the existing entry and restart HA after the update. The review reuses the receiver and sends no notification preference updates, including when an alert is off. It may open an ordinary GM One session to read EV settings. No vehicle refresh, new sensor, recurring polling or payload capture is required.
