@@ -1287,7 +1287,7 @@ def subscription_delivery(action="lockDoor", ref="fixture-request", status="SUCC
     (Command.STOP, "cancelStart"), (Command.HONK, "alert"), (Command.FLASH, "alert"),
     (Command.STOP_ALERT, "cancelAlert"), (Command.LOCK_TRUNK, "lockTrunk"),
     (Command.UNLOCK_TRUNK, "unlockTrunk"), (Command.STOP_CHARGING, "performStopCharging"),
-    (Command.SET_LIMIT, "evTargetChargeLevelUpdate"),
+    (Command.SET_LIMIT, "evTargetChargeLevelUpdate"), (Command.SET_LIMIT, "setTargetChargeLevel"),
 ])
 async def test_subscription_completes_all_controls_without_a_read(hass, command, action, capture):
     with (
@@ -1305,6 +1305,8 @@ async def test_subscription_completes_all_controls_without_a_read(hass, command,
         await owner.async_send(command, 80 if command == Command.SET_LIMIT else None)
         assert owner.commands.pending is not None
         delivery = subscription_delivery(action)
+        if action == "setTargetChargeLevel":
+            delivery["data"]["url"] = delivery["data"]["url"].replace("/veh/cmd/", "/veh/ev/")
         listener.callback(delivery, "delivery", None)
         await hass.async_block_till_done()
         assert owner.commands.pending is None and owner.commands.monitor is None

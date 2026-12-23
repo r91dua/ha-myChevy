@@ -7,11 +7,13 @@ import pytest
 
 from custom_components.chevy_on_demand.ev_session import EVSession
 from custom_components.chevy_on_demand.http import GM_HOST, CloudError
+from custom_components.chevy_on_demand.snapshot import Snapshot
 from custom_components.chevy_on_demand.vehicle import (
-    EV_URL, Command, CommandStatus, VehicleClient,
+    EV_URL, Command, CommandStatus, VehicleClient, command_support,
 )
 
 VIN = "1GC00000000001234"
+GM_ONE_PATH = "/api/gmone/v1/vehicle/performSetChargingSettings"
 TARGET_PATH = "/veh/ev/v3/setTargetChargeLevel/{VIN}"
 OVERRIDE_PATH = "/veh/ev/v3/chargeOverride/{VIN}"
 pytestmark = pytest.mark.asyncio
@@ -35,10 +37,10 @@ def client():
 
 
 @pytest.mark.parametrize("level", [80, 90, 100])
-async def test_target_uses_one_ev_write_and_matches_the_session(level):
+async def test_gm_one_target_uses_one_ev_write_and_matches_the_session(level):
     vehicle = client()
     request = AsyncMock(side_effect=[
-        catalog("evTargetChargeLevelUpdate", f"https://{GM_HOST}:443{TARGET_PATH}"),
+        catalog("evTargetChargeLevelUpdate", GM_ONE_PATH),
         {"results": [{"loginResponse": {"token": "fixture"},
                       "getVehicleChargingMetricsResponse": {"vehicleId": "test-car"}}]},
         {"success": True, "ref": "example-ref", "results": [{"vehicleId": "test-car", "tcl": level}]},
@@ -108,7 +110,7 @@ async def test_charge_now_rechecks_eligibility_and_route_before_writing(details)
     {"results": [{"error": "rejected"}]},
 ])
 async def test_target_rejects_conflicting_results_without_retry(response):
-    request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", TARGET_PATH), response])
+    request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", GM_ONE_PATH), response])
     vehicle = client()
     with (
         patch("custom_components.chevy_on_demand.vehicle.request_json", request),
@@ -135,7 +137,7 @@ async def test_charge_target_reuses_ev_context_until_refusal_then_opens_a_new_se
     ]
     read = {"results": [{"vehicleId": "test-car", "soc": 65, "tcl": 80}]}
     request = AsyncMock(side_effect=[
-        ev_login(related), read, catalog("evTargetChargeLevelUpdate", TARGET_PATH),
+        ev_login(related), read, catalog("evTargetChargeLevelUpdate", GM_ONE_PATH),
         CloudError(403, stage="ev_command"), ev_login(related), read,
     ])
     vehicle = client()
@@ -178,7 +180,7 @@ async def test_charge_target_reuses_ev_context_until_refusal_then_opens_a_new_se
     [{"vehicleVIN": VIN, "vehicleId": "test-car"}] * 2,
 ])
 async def test_ev_identity_conflict_stops_before_target_write(related):
-    request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", TARGET_PATH), ev_login(related)])
+    request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", GM_ONE_PATH), ev_login(related)])
     vehicle = client()
     with patch("custom_components.chevy_on_demand.vehicle.request_json", request), pytest.raises(CloudError) as err:
         await vehicle.send(VIN, Command.SET_LIMIT, 80)
@@ -191,3 +193,78 @@ async def test_architecture_comes_from_selected_vehicle_and_can_be_unknown():
     car = {"vehicleId": "test-car", "vehicleVIN": VIN, "architecture": "globalA"}
     assert EVSession.from_response(ev_login([car]), VIN, "test-sid").architecture == "globalA"
     assert EVSession.from_response(ev_login([]), VIN, "test-sid").architecture == "unknown"
+
+
+@pytest.mark.parametrize(("name", "path", "level"), [
+    ("evTargetChargeLevelUpdate", f"https://{GM_HOST}:443{TARGET_PATH}", 90),
+    ("evTargetChargeLevelUpdate", TARGET_PATH.format(VIN=VIN), 80),
+    ("setTargetChargeLevel", TARGET_PATH.replace("{VIN}", "{vin}"), 100),
+])
+async def test_v3_target_uses_one_mobile_post_and_tracks_gm_reference(name, path, level):
+    history = "/veh/ev/v3/history/setTargetChargeLevel/requests/target-1"
+    request = AsyncMock(side_effect=[
+        catalog(name, path),
+        {"commandResponse": {"requestId": "target-1", "status": "PENDING", "url": history}},
+    ])
+    with patch("custom_components.chevy_on_demand.vehicle.request_json", request):
+        receipt = await client().send(VIN, Command.SET_LIMIT, level)
+    assert [call.args[1] for call in request.await_args_list] == ["GET", "POST"]
+    post = request.await_args
+    assert post.args[2:] == (f"https://{GM_HOST}/veh/ev/v3/setTargetChargeLevel/{VIN}", GM_HOST)
+    assert post.kwargs["json"] == {"targetChargeLevel": level}
+    assert "data" not in post.kwargs and "params" not in post.kwargs
+    assert post.kwargs["headers"] == {**VehicleClient._mobile_headers("fixture"), "push-request": "allow"}
+    assert post.kwargs["stage"] == "v3_target" and post.kwargs["read_forbidden_code"]
+    assert receipt.status == CommandStatus.IN_PROGRESS and receipt.request_id == "target-1"
+    assert receipt.status_url == f"https://{GM_HOST}{history}"
+    assert receipt.readings is None
+
+
+@pytest.mark.parametrize("response", [
+    CloudError(403, stage="v3_target"), CloudError(stage="v3_target", reason="transport"),
+    {"success": False}, {"commandResponse": {"status": "SUCCESS", "requestId": "test", "vin": "other"}},
+    {"requestId": "other", "commandResponse": {"status": "SUCCESS", "requestId": "test"}},
+])
+async def test_v3_target_never_replays_after_denial_timeout_or_conflict(response):
+    request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", TARGET_PATH), response])
+    with patch("custom_components.chevy_on_demand.vehicle.request_json", request), pytest.raises(CloudError):
+        await client().send(VIN, Command.SET_LIMIT, 90)
+    assert [call.args[1] for call in request.await_args_list] == ["GET", "POST"]
+    assert request.await_args.kwargs["stage"] == "v3_target"
+
+
+@pytest.mark.parametrize("record", [
+    {"isEligible": False}, {"isEligible": "true"}, {"isPrivSessionRequired": True},
+    {"url": "https://example.invalid" + TARGET_PATH}, {"url": TARGET_PATH + "?extra=1"},
+    {"url": TARGET_PATH.format(VIN="1GC00000000009999")}, {"url": GM_ONE_PATH},
+    {"name": "performSetChargingSettings", "url": GM_ONE_PATH},
+])
+async def test_conflicting_target_catalog_never_writes(record):
+    details = catalog("evTargetChargeLevelUpdate", TARGET_PATH)
+    records = details["commands"]["vehicleCommands"]
+    records.append({**records[0], **record})
+    with patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(return_value=details)) as request:
+        with pytest.raises(CloudError):
+            await client().send(VIN, Command.SET_LIMIT, 90)
+    request.assert_awaited_once()
+    assert request.await_args.args[1] == "GET"
+
+
+async def test_v3_target_measurements_and_route_cache():
+    details = catalog("evTargetChargeLevelUpdate", TARGET_PATH.format(VIN=VIN))
+    support = command_support(details)
+    assert support.charge_limit_route == "setTargetChargeLevel"
+    cache = Snapshot(capability=support, fetched_at={"controls": "2026-01-01T00:00:00+00:00"}).as_cache()
+    assert VIN not in repr(cache)
+    assert Snapshot.from_cache(cache, include_ev=True).capability.charge_limit_route == "setTargetChargeLevel"
+    cache["controls"]["charge_limit_route"] = "https://example.invalid"
+    assert Snapshot.from_cache(cache, include_ev=True).capability.charge_limit_route is None
+    del cache["controls"]["charge_limit_route"]
+    assert Snapshot.from_cache(cache, include_ev=True).capability.charge_limit_route is None
+
+    response = {"commandResponse": {"status": "SUCCESS", "requestId": "target-2",
+                                    "results": [{"utc": 1780000000000, "tcl": 90}]}}
+    with patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(side_effect=[details, response])):
+        receipt = await client().send(VIN, Command.SET_LIMIT, 90)
+    assert receipt.status == CommandStatus.COMPLETED
+    assert receipt.readings == response

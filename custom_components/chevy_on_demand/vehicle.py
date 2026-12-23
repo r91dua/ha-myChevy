@@ -117,7 +117,7 @@ def _ev_receipt(response: dict, reference: str, vin: str, vehicle_id: str) -> Co
     return CommandReceipt(status, reference, readings=response or None)
 
 
-def _override_receipt(
+def _mobile_charging_receipt(
     receipt: CommandReceipt, response: dict, vin: str, vehicle_id: str | None,
 ) -> CommandReceipt:
     if receipt.status in {CommandStatus.FAILED, CommandStatus.CANCELED}:
@@ -194,6 +194,8 @@ CABIN_TEMPERATURE_C = "cabin_temperature_c"
 CABIN_TEMPERATURES_C = range(16, 31)
 CABIN_START_COMMAND = "remotePreConditionEvStart"
 EV_TARGET_UPDATE = "evTargetChargeLevelUpdate"
+V3_TARGET = "setTargetChargeLevel"
+GM_ONE_TARGET = "performSetChargingSettings"
 ROUTE_NOT_IMPLEMENTED = "advertised route not implemented"
 
 
@@ -209,11 +211,11 @@ COMMAND_NAMES = {
     Command.LOCK_TRUNK: ("lockTrunk",),
     Command.UNLOCK_TRUNK: ("unlockTrunk",),
     Command.STOP_CHARGING: ("stopCharging", "performStopCharging"),
-    Command.SET_LIMIT: ("setChargeLevelTarget", "performSetChargingSettings", EV_TARGET_UPDATE, "setTargetChargeLevel"),
+    Command.SET_LIMIT: ("setChargeLevelTarget", GM_ONE_TARGET, EV_TARGET_UPDATE, V3_TARGET),
     Command.CHARGE_NOW: ("chargeOverride", "evChargeOverride"),
 }
 
-EV_COMMAND_ACTIONS = {Command.SET_LIMIT: "performSetChargingSettings", Command.STOP_CHARGING: "performStopCharging"}
+EV_COMMAND_ACTIONS = {Command.SET_LIMIT: GM_ONE_TARGET, Command.STOP_CHARGING: "performStopCharging"}
 
 COMMAND_LABELS = {
     "remotePreConditionEvStart": "Start EV cabin preconditioning",
@@ -248,6 +250,7 @@ class ControlSupport:
     legacy_actions: tuple[Command, ...] = ()
     details: dict = field(default_factory=dict, repr=False)
     missing_routes: tuple[str, ...] = ()
+    charge_limit_route: str | None = None
 
     def available_commands(self) -> dict[str, dict[str, str | list[str]]]:
         """List every eligible GM command, even when HA has no matching action."""
@@ -260,6 +263,10 @@ class ControlSupport:
             commands[name] = {"label": COMMAND_LABELS.get(name, " / ".join(actions) or name),
                               "home_assistant_actions": actions}
         return commands
+
+
+def _v3_target_url(vin: str) -> str:
+    return f"https://{GM_HOST}/veh/ev/v3/{V3_TARGET}/{vin}"
 
 
 def _command_url(command: Command, vin: str, *, legacy: bool = False) -> str:
@@ -302,11 +309,10 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         if command not in EV_COMMAND_ACTIONS:
             routes += (_command_url(command, vin, legacy=True),)
         expected_routes.update(dict.fromkeys(aliases, routes))
-    # The app's percentage screen uses GM One even though the vehicle
-    # catalog can describe this capability with a VIN-specific EV v3 URL.
-    # Recognize the marker, never send a guessed v3 body or retry via v3.
-    for name in (EV_TARGET_UPDATE, "setTargetChargeLevel"):
-        expected_routes[name] += (f"https://{GM_HOST}/veh/ev/v3/setTargetChargeLevel/{vin}",)
+    # The catalog name and the command path can differ. Only a recognized
+    # path for the selected VIN can opt this request into the v3 transport.
+    for name in (EV_TARGET_UPDATE, V3_TARGET):
+        expected_routes[name] += (_v3_target_url(vin),)
     expected_routes[CABIN_START_COMMAND] = expected_routes[COMMAND_NAMES[Command.START][0]]
     catalog = {}
     advertised_routes: dict[str, set[str]] = {}
@@ -328,10 +334,26 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         if name in expected_routes and isinstance(link := item.get("url"), str) and link:
             advertised_routes.setdefault(name, set()).add(link)
 
-    matches = {name: {route for route in expected_routes[name] if any(_matches_advertised_route(link, route, vin) for link in links)}
-               for name, links in advertised_routes.items()}
-    unsupported = {name for name, routes in matches.items() if not routes}
-    require_route = {EV_TARGET_UPDATE, "setTargetChargeLevel", *COMMAND_NAMES[Command.CHARGE_NOW]}
+    matches: dict[str, set[str]] = {}
+    unsupported: set[str] = set()
+    target_routes: set[str] = set()
+    for name, links in advertised_routes.items():
+        matches[name] = set()
+        for link in links:
+            route = next((url for url in expected_routes[name] if _matches_advertised_route(link, url, vin)), None)
+            if route:
+                matches[name].add(route)
+            elif name in COMMAND_NAMES[Command.SET_LIMIT]:
+                # A valid duplicate must not hide a foreign charge target URL.
+                unsupported.add(name)
+        if not matches[name]:
+            unsupported.add(name)
+        if name in COMMAND_NAMES[Command.SET_LIMIT]:
+            target_routes.update(matches[name])
+    if len(target_routes) > 1:
+        # Both transports were advertised. Do not guess which one should write.
+        unsupported.update(set(COMMAND_NAMES[Command.SET_LIMIT]).intersection(advertised_routes))
+    require_route = {EV_TARGET_UPDATE, V3_TARGET, *COMMAND_NAMES[Command.CHARGE_NOW]}
     missing = require_route.intersection(catalog).difference(advertised_routes)
     unsupported.update(missing)
     support = {}
@@ -354,9 +376,13 @@ def command_support(response: Mapping[str, Any]) -> ControlSupport:
         cabin_routes = matches.get(CABIN_START_COMMAND)
         if (cabin_routes is not None or legacy_start) and _command_url(Command.START, vin, legacy=legacy_start) not in (cabin_routes or ()):
             unsupported.add(CABIN_START_COMMAND)
+    charge_limit_route = None
+    if support[Command.SET_LIMIT] == "eligible":
+        charge_limit_route = V3_TARGET if _v3_target_url(vin) in target_routes else GM_ONE_TARGET
     return ControlSupport(
         support, catalog, tuple(sorted(unsupported)), tuple(legacy_actions),
         details=vehicle_details(response), missing_routes=tuple(sorted(missing)),
+        charge_limit_route=charge_limit_route,
     )
 
 
@@ -542,8 +568,9 @@ class VehicleClient:
                 raise CloudError(reason="cabin_temperature_not_eligible")
         token = await self._vehicle_token(vin)
         legacy = command in support.legacy_actions
-        command_url = _command_url(command, vin, legacy=legacy)
-        uses_ev_session = command in EV_COMMAND_ACTIONS
+        v3_target = command == Command.SET_LIMIT and support.charge_limit_route == V3_TARGET
+        command_url = _v3_target_url(vin) if v3_target else _command_url(command, vin, legacy=legacy)
+        uses_ev_session = command in EV_COMMAND_ACTIONS and not v3_target
         if uses_ev_session:
             session = await self._ev_session(token, vin)
             vehicle_id = session.vehicle_id
@@ -573,7 +600,11 @@ class VehicleClient:
         else:
             action = COMMAND_NAMES[command][0]
             body = None
-            if command == Command.CHARGE_NOW:
+            if v3_target:
+                # The Android service takes a numeric targetChargeLevel. Its
+                # final JSON serialization is unverified. Never replay a write.
+                body = {"targetChargeLevel": level}
+            elif command == Command.CHARGE_NOW:
                 body = {"chargeOverrideRequest": {"mode": "CHARGE_NOW"}}
             elif command == Command.START and cabin_temperature_c is not None:
                 body = {"cabinTemperature": cabin_temperature_c}
@@ -589,11 +620,12 @@ class VehicleClient:
             response = await request_json(
                 self.auth.session, "POST", command_url, GM_HOST,
                 headers={**self._mobile_headers(token), "push-request": "allow"},
-                json={} if legacy and body is None else body, allow_empty=True, response_metadata=metadata, stage="vehicle_command",
+                json={} if legacy and body is None else body, allow_empty=True, response_metadata=metadata,
+                stage="v3_target" if v3_target else "vehicle_command", read_forbidden_code=v3_target,
             )
             receipt = CommandReceipt.from_response(response, command_url=command_url, location=metadata.location)
-            if command == Command.CHARGE_NOW:
-                receipt = _override_receipt(receipt, response, vin, self.known_ev_id(vin))
+            if v3_target or command == Command.CHARGE_NOW:
+                receipt = _mobile_charging_receipt(receipt, response, vin, self.known_ev_id(vin))
         if receipt.status not in {CommandStatus.FAILED, CommandStatus.CANCELED} and (response.get("error") or response.get("errors")):
             raise CloudError(stage="ev_command" if uses_ev_session else "vehicle_command", reason="command_response_error")
         return receipt

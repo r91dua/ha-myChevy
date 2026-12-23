@@ -30,6 +30,14 @@ On the test Equinox, the official app could change the target while 0.5.12 retur
 
 Match push outcomes by live reference. Record only recognized authorization codes in the summary when a denial arrives after an HTTP failure. Never associate an uncorrelated message with the last control based on timing. An official app change may produce no HA notification. This observation does not establish GM's delivery rules.
 
+## Catalog-selected charge limit in 0.5.14
+
+The test Equinox still returned HTTP 403 on GM One in 0.5.13. This release supersedes the 0.5.12 rule that treated the v3 URL only as a capability marker. Android 8.24.0 includes a separate mobile command client for `setTargetChargeLevel`. Its service passes a numeric `targetChargeLevel` option, but the shared POST helper reads a separate body property. Static inspection did not establish how the percentage reaches the wire. The single-field JSON body is an experimental assumption. The official percentage screen still dispatched GM One in the inspected build.
+
+Select EV v3 only for an eligible `evTargetChargeLevelUpdate` or `setTargetChargeLevel` with a recognized target URL for the authorized VIN. Reject conflicting paths and preserve the previous GM One path for compatible vehicles. Check the catalog again at submission. Only a fixed route label is cached for display. Never use the cached value to authorize a write, transmit an entitlement flag, or retry through the other transport.
+
+Use GM's mobile command receipt and request ID for v3, as for Charge now. A successful acknowledgement or an echo of the requested percentage cannot establish a new measured target. Check fresh telemetry separately. The live v3 request and reply remain unverified.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

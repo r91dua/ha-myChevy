@@ -15,7 +15,7 @@ from .telemetry import (
     number,
     scalar,
 )
-from .vehicle import Command, ControlSupport
+from .vehicle import GM_ONE_TARGET, V3_TARGET, Command, ControlSupport
 from .vehicle_details import clean_details
 
 
@@ -98,6 +98,7 @@ class Snapshot:
                     unsupported = record.get("unsupported_routes", [])
                     legacy = record.get("legacy_actions", [])
                     missing = record.get("missing_routes", [])
+                    route = record.get("charge_limit_route")
                     snapshot.capability = ControlSupport(
                         {command: status for command in Command if isinstance(status := controls.get(command.value), str)},
                         {name: status for name, status in advertised.items() if FIELD_NAME.fullmatch(name) and isinstance(status, str)},
@@ -106,6 +107,7 @@ class Snapshot:
                         tuple(command for command in Command if command.value in legacy)
                         if isinstance(legacy, (list, tuple)) else (),
                         details=clean_details(record.get("details")),
+                        charge_limit_route=route if route in (V3_TARGET, GM_ONE_TARGET) else None,
                         missing_routes=tuple(name for name in missing if isinstance(name, str) and name in advertised
                                              and FIELD_NAME.fullmatch(name)) if isinstance(missing, (list, tuple)) else (),
                     )

@@ -31,6 +31,7 @@ from custom_components.chevy_on_demand.storage import account_key
 from custom_components.chevy_on_demand.telemetry import VehicleHealth
 from custom_components.chevy_on_demand.vehicle import (
     ROUTE_NOT_IMPLEMENTED, Command, CommandPoll, CommandReceipt, CommandStatus, ControlSupport, Metrics, Vehicle, VehicleClient,
+    command_support,
 )
 
 pytestmark = [pytest.mark.usefixtures("enable_custom_integrations"), pytest.mark.asyncio]
@@ -645,26 +646,36 @@ async def test_ev_controls_discard_a_refused_session_without_resending(command: 
     (b'<html>Forbidden</html>', None),
     (b'{"code":"EV_WRITE_FORBIDDEN","message":"' + b'x' * 4096 + b'"}', None),
 ])
-async def test_charge_limit_403_shows_only_safe_gm_error_code(hass: HomeAssistant, error_body: bytes, gm_code: str | None) -> None:
+@pytest.mark.parametrize("v3", [False, True])
+async def test_charge_limit_403_shows_only_safe_gm_error_code(
+    hass: HomeAssistant, error_body: bytes, gm_code: str | None, v3: bool,
+) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
         data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
     )
     entry.add_to_hass(hass)
     store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+    route = "setTargetChargeLevel" if v3 else "performSetChargingSettings"
+    details = {"vin": TEST_VIN, "commands": {"vehicleCommands": [{
+        "name": "evTargetChargeLevelUpdate" if v3 else route, "isEligible": True,
+        "url": f"/veh/ev/v3/{route}/{TEST_VIN}" if v3 else f"/api/gmone/v1/vehicle/{route}",
+    }]}}
     responses = {
-        "details": (200, json.dumps({"vin": TEST_VIN, "commands": {"vehicleCommands": [
-            {"name": "performSetChargingSettings", "isEligible": True, "url": "/api/gmone/v1/vehicle/performSetChargingSettings"},
-        ]}}).encode()),
+        "details": (200, json.dumps(details).encode()),
         "initSession": (200, b'{"results":[{"loginResponse":{"token":"fixture-ev"},'
                              b'"getVehicleChargingMetricsResponse":{"vehicleId":"fixture-car"}}]}'),
-        "performSetChargingSettings": (403, error_body),
+        route: (403, error_body),
     }
     requests = []
 
     @asynccontextmanager
     async def response(method, url, **_kwargs):
         action = url.rsplit("/", 1)[1]
+        if action == TEST_VIN:
+            assert url == f"https://{GM_HOST}/veh/ev/v3/setTargetChargeLevel/{TEST_VIN}"
+            assert _kwargs["json"] == {"targetChargeLevel": 85}
+            action = "setTargetChargeLevel"
         requests.append((method, action))
         status, body = responses[action]
 
@@ -682,9 +693,11 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(hass: HomeAssistan
         await hass.async_block_till_done()
         coordinator = entry.runtime_data
         coordinator.client.auth.authorized_vins = [TEST_VIN]
-        coordinator.async_set_updated_data(Snapshot(capability=ControlSupport({Command.SET_LIMIT: "eligible"})))
+        coordinator.async_set_updated_data(Snapshot(capability=command_support(details)))
         await hass.async_block_till_done()
         registry = er.async_get(hass)
+        catalog_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
+        assert hass.states.get(catalog_id).attributes["charge_limit_route"] == route
         number_id = registry.async_get_entity_id("number", DOMAIN, f"{TEST_VIN}_command_set_limit")
         status_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_result")
         with patch.object(coordinator.client.auth.session, "request", side_effect=response):
@@ -693,12 +706,16 @@ async def test_charge_limit_403_shows_only_safe_gm_error_code(hass: HomeAssistan
             async_fire_time_changed(hass, dt_util.utcnow() + timedelta(days=1))
             await hass.async_block_till_done(wait_background_tasks=True)
 
-        expected = "Submitting the EV command returned GM HTTP 403"
+        stage = "Submitting setTargetChargeLevel (EV v3)" if v3 else "Submitting the EV command"
+        expected = f"{stage} returned GM HTTP 403"
         if gm_code:
             expected = f"{expected} (GM code {gm_code})"
         assert str(error.value) == f"{expected}. Vehicle execution was not verified."
         assert hass.states.get(status_id).state == f"Set charge limit: {expected}"
-        assert requests == [("GET", "details"), ("POST", "initSession"), ("POST", "performSetChargingSettings")]
+        expected_requests = [("GET", "details")]
+        if not v3:
+            expected_requests.append(("POST", "initSession"))
+        assert requests == [*expected_requests, ("POST", route)]
         assert coordinator.update_interval is None
         assert TEST_VIN not in coordinator.client._ev_sessions
 

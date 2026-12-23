@@ -33,6 +33,7 @@ _STAGE_LABELS = {
     "command_eligibility": "Checking eligibility",
     "ev_session": "Opening the EV session",
     "ev_command": "Submitting the EV command",
+    "v3_target": "Submitting setTargetChargeLevel (EV v3)",
     "vehicle_command": "Submitting the command",
     "gm_token_exchange": "Opening the GM vehicle session",
     "microsoft_token": "Refreshing the GM account session",
