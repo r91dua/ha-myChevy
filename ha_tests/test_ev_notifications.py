@@ -282,6 +282,80 @@ async def test_0522_review_matches_uuid_on_same_contact_only(key, number):
 
 
 @pytest.mark.asyncio
+async def test_0523_upgrade_reads_all_ev_flags_without_changing_any_contact():
+    contact_id, phone_id = str(uuid4()), str(uuid4())
+    directory = {"notificationTypes": [{
+        "code": "CHARGING", "enabled": True, "notificationTypeCategory": "Customer",
+        "contactMechanisms": [{"category": "MYBRAND_MOBILE_APP", "contactMechanismDetails": [
+            {"address": str(uuid4()), "customerIssName": "Phone", "id": phone_id, "receiveNotfn": True},
+            {"address": DEVICE, "customerIssName": "Home Assistant", "id": contact_id, "receiveNotfn": True},
+        ]}],
+    }]}
+    flags = {code: bool(index % 2) for index, code in enumerate(alerts.EV_ALERTS)}
+    response = {"success": True, "results": [
+        {"notificationType": code, "contacts": [
+            {"contactNumber": contact_id, "contactValue": DEVICE, "isEnabled": enabled}
+        ]} for code, enabled in flags.items()
+    ]}
+    manager = enrollment()
+    record = previous_record()
+    record["enrollment"].update(policy=4, read_only=True,
+                                ev_error={"stage": "contacts", "reason": "contact_number_mismatch"})
+    assert needs_enrollment(record)
+    api = client_api()
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    with (
+        patch("custom_components.chevy_on_demand.push_api.request_json", AsyncMock(return_value=directory)) as lookup,
+        patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send,
+    ):
+        await manager.run(record, api, None)
+    assert [call.args[1] for call in lookup.await_args_list] == ["GET", "GET"]
+    assert [call.args[1] for call in send.await_args_list] == ["GET"]
+    assert manager.read_only and manager.status == "no_changes"
+    assert manager.ev_status == "checked" and not manager.ev_error
+    assert manager.ev_alerts == {code: "enabled" if flag else "disabled" for code, flag in flags.items()}
+    assert not manager.confirmed and not manager.ev_confirmed
+    for code in flags:
+        check = manager.ev_contact_checks[code]
+        assert check["matched_by"] == "contact_value" and check["number_matches_charging_id"] is True
+    assert not needs_enrollment(record)
+    restored = enrollment()
+    restored.restore(record)
+    assert restored.summary() == manager.summary()
+    for value in (DEVICE, contact_id, phone_id, PERSON, CAR, VIN):
+        assert value not in str((record, restored.summary(), manager.push.store.async_save.await_args))
+    # An enrollment pass must still reject this format even with the correct ID.
+    with pytest.raises(CloudError):
+        alerts.alert_states(response, (PERSON, CAR, DEVICE), VIN, charging_id=contact_id)
+
+
+@pytest.mark.parametrize("case", ["missing_value", "device_only", "phone", "wrong_id", "no_id", "conflict", "mixed"])
+def test_directory_uuid_requires_both_matches_on_one_contact(case):
+    directory_id, phone = str(uuid4()), str(uuid4())
+    response = settings()
+    contacts = response["results"][0]["contacts"]
+    contact = contacts[0]
+    contact.update(contactNumber=directory_id, contactValue=DEVICE)
+    if case in ("missing_value", "device_only"):
+        del contact["contactValue"]
+        if case == "device_only":
+            contact["deviceId"] = DEVICE
+    elif case == "phone":
+        contact["contactValue"] = phone
+    elif case == "wrong_id":
+        contact["contactNumber"] = phone
+    elif case == "no_id":
+        directory_id = None
+    elif case == "conflict":
+        contact["deviceId"] = phone
+    elif case == "mixed":
+        contacts.append({"contactValue": phone, "isEnabled": True})
+    states = alerts.alert_states(response, (PERSON, CAR, DEVICE), VIN, read_only=True, charging_id=directory_id)
+    assert states[STARTED] == "unverified"
+    assert states["aborted"] == "enabled"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["other_uuid", "directory_id", "phone", "mixed", "conflict", "duplicate"])
 async def test_no_device_proof_never_reports_contact_delivery(case):
     response = settings()

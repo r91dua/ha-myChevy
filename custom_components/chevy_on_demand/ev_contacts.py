@@ -59,10 +59,10 @@ def review_contact(contact, device, charging_id, check):
         device_id=_kind(contact.get("deviceId"), device),
         matched_by="none",
     )
+    matches_charging_id = False
     if charging_id is not None and type(number) in (str, int):
-        # These identifiers belong to separate services. Equality is evidence
-        # for troubleshooting only and cannot bind a contact to this receiver.
-        check["number_matches_charging_id"] = str(number) == str(charging_id)
+        matches_charging_id = str(number) == str(charging_id)
+        check["number_matches_charging_id"] = matches_charging_id
 
     if "contactValue" in contact and check["contact_value"] != "ha_device":
         raise CloudError(reason="contact_value_mismatch")
@@ -70,6 +70,14 @@ def review_contact(contact, device, charging_id, check):
         raise CloudError(reason="device_mismatch")
     if check["contact_number"] == "ha_device":
         check["matched_by"] = "contact_number"
+        return
+
+    # GM can return the directory contact UUID instead of the installation
+    # UUID. Require both the unique CHARGING ID from this review and the
+    # installation in contactValue on this row. This only verifies a reading.
+    if (check["contact_number"] == "other_uuid" and matches_charging_id
+            and check["contact_value"] == "ha_device"):
+        check["matched_by"] = "contact_value"
         return
 
     # GM filters the GET by contactValue. A numeric record number may differ

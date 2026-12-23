@@ -123,3 +123,11 @@ On the test vehicle the 0.5.22 check found the individual trip and theft categor
 In the inspected Android app, the EV settings query filters by device ID in `contactValue`. The UI reads the returned contact number for the setter. The 0.5.22 mismatch gives no evidence of the number's actual format. Keep the strict write path unchanged. For read-only reviews, accept a numeric or missing number only with a matching HA UUID on that contact. A matching general charging ID alone is insufficient. Reject conflicting UUIDs, multiple contacts and duplicate alert rows. A bad contact can invalidate one flag while a foreign vehicle or account invalidates the response. Never accept a replacement session token from a partial reply.
 
 Completed policy 2 and 3 receivers get one policy 4 read-only review. Keep the underlying identifiers transient. Filter the new per-alert checks again when loading the snapshot. Restarting after the review must not re-register the destination, repeat the checks or replay any preference changes.
+
+## Verify separate charging and installation UUIDs in 0.5.24
+
+On the test Equinox, all ten 0.5.23 EV rows had a contact value matching HA and a different UUID as the contact number. That number matched the unique HA contact ID in the active CHARGING directory. The old rule rejected all ten before reading their flags.
+
+For a read-only review, accept a different UUID only if it equals the CHARGING ID from this pass and the same contact's `contactValue` matches the installation. A matching `deviceId` alone cannot substitute for that value here. Continue to reject mixed contacts and conflicting identities. Report `matched_by: contact_value` with `number_matches_charging_id: true`. Never infer a flag from the match or use it for enrollment or write verification.
+
+Completed policies 2 through 4 receive a one-time policy 5 review. The test vehicle also showed other app destinations enabled for both individual trips and theft while the shared categories were disabled. Leave both shared switches alone. A reported setting cannot confirm delivery to any receiver.

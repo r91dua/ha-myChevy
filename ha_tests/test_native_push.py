@@ -1718,7 +1718,7 @@ async def test_upgrade_verified_enrollment_without_renewing_receiver(hass):
         await hass.config_entries.async_unload(entry.entry_id)
 
 
-@pytest.mark.parametrize("policy", [2, 3])
+@pytest.mark.parametrize("policy", [2, 3, 4])
 async def test_diagnostic_upgrade_stays_read_only_across_reloads(hass, policy):
     """A saved receiver gets a fresh snapshot once without replacing its registration."""
     with network() as net, patch.object(push.Notifications, "enable_contact", AsyncMock()) as edit:

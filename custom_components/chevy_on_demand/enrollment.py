@@ -13,8 +13,8 @@ OUTCOMES = (
     "unavailable", "cooldown", "not_listed",
 )
 
-READ_ONLY_UPGRADES = (2, 3)  # 0.5.21 and 0.5.22
-POLICY = 4
+READ_ONLY_UPGRADES = (2, 3, 4)  # 0.5.21 through 0.5.23
+POLICY = 5
 EV_OUTCOMES = ("partial", "checked", "not_checked", "unavailable", "verified", "no_changes", "unverified", "interrupted")
 
 
