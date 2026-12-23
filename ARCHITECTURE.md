@@ -16,6 +16,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
 | Comparing requested battery targets and active charging with fresh measurements | `charge_check.py`, shown on Last remote command by `sensor.py` |
 | GM notification contact matching, single-category transport and one-time enrollment | `notification_preferences.py`, `push_api.py` and `enrollment.py` |
+| Read-only notification review and fixed diagnostic fields | `enrollment.py` selects the upgrade path. `notification_preferences.py` separates the category and contact switches. `notification_diagnostics.py` filters errors and catalog details on capture and restore. |
 | Device-filtered GM One charging preference reads, form updates and verification | `ev_notifications.py` with the same EV session and coordinator request lock as vehicle reads |
 | Google enrollment, GM registration, decoding and listener lifecycle | `google_receiver.py`, `push_api.py`, `push_client.py` and `push.py` |
 | Notification classification, diagnostic filtering and bounded history | `notifications.py`, `payload.py` and `notification_history.py` |

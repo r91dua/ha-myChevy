@@ -28,6 +28,7 @@ class Preferences:
     present: bool
     charging: bool | None
     states: dict[str, str] = field(default_factory=dict, compare=False)
+    details: dict[str, dict] = field(default_factory=dict, compare=False, kw_only=True)
     contact_flags: dict[str, bool] = field(default_factory=dict, compare=False, kw_only=True)
     scopes: dict[str, str] = field(default_factory=dict, compare=False, kw_only=True)
     # These values exist only between the lookup and verification. Never include
@@ -90,9 +91,39 @@ def _scope(category, vin):
     return None
 
 
+def _status(category):
+    values = [category[key] for key in ("status", "notificationtypestatus") if key in category]
+    if not values:
+        return "not_reported"
+    if len(values) == 2 and values[0] != values[1]:
+        return "ambiguous"
+    return values[0] if values[0] in ("ACTIVE", "INACTIVE") else "unknown"
+
+
+def _catalog_detail(category, contacts, scope, other_ids, vin):
+    """Keep the shared switch separate from HA's own flag and contact availability."""
+    detail = {
+        "status": _status(category), "scope": scope or "unknown",
+        "category_enabled": _flag(category.get("enabled")),
+        "ha_contact": "missing", "ha_contact_enabled": None, "unique_contact_id": None,
+    }
+    if category.get("vin") not in (None, "", vin):
+        detail.update(ha_contact="unverified", category_enabled=None)
+    elif len(contacts) > 1:
+        detail["ha_contact"] = "ambiguous"
+    elif contacts:
+        ident, receive = contacts[0]
+        detail.update(ha_contact="matched", ha_contact_enabled=receive,
+                      unique_contact_id=ident is not None and _id_key(ident) not in other_ids)
+    return detail
+
+
 def _state(category, matches, scope, other_ids):
-    if any(category.get(key, "ACTIVE") != "ACTIVE" for key in ("status", "notificationtypestatus")):
+    status = _status(category)
+    if status == "INACTIVE":
         return "inactive"
+    if status not in ("ACTIVE", "not_reported"):
+        return "ambiguous"
     if scope is None:
         return "scope_unverified"
     if not matches:
@@ -146,10 +177,13 @@ def preferences(data, device, vin, profile):
     ids = {}
     scopes = {}
     flags = {}
+    details = {}
     for code in CATEGORIES:
         rows = categories.get(code, [])
         if len(rows) != 1:
             states[code] = "ambiguous" if rows else "not_listed"
+            if rows:
+                details[code] = {"status": "ambiguous", "scope": "unknown", "ha_contact": "ambiguous"}
             continue
         contacts = matches.get(code, [])
         # Showing a receiver flag does not authorize a change. Some GM
@@ -157,6 +191,7 @@ def preferences(data, device, vin, profile):
         if len(contacts) == 1 and contacts[0][1] is not None and rows[0].get("vin") in (None, "", vin):
             flags[code] = contacts[0][1]
         scope = _scope(rows[0], vin)
+        details[code] = _catalog_detail(rows[0], contacts, scope, other_ids, vin)
         if scope:
             scopes[code] = scope
         states[code] = _state(rows[0], contacts, scope, other_ids)
@@ -164,5 +199,5 @@ def preferences(data, device, vin, profile):
             ids[code] = matches[code][0][0]
     return Preferences(
         bool(matches), flags.get("CHARGING"), states, ids, others, (profile, device, vin),
-        scopes=scopes, contact_flags=flags,
+        scopes=scopes, contact_flags=flags, details=details,
     )

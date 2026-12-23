@@ -280,3 +280,68 @@ async def test_no_account_or_inactive_writes_even_with_an_id():
         with pytest.raises(CloudError):
             await api.enable_contact(diagnostic, "CHARGING")
         assert request.await_count == 1 and request.await_args.args[1] == "GET"
+
+
+@pytest.mark.asyncio
+async def test_0521_review_exposes_outside_active_contact_without_updating():
+    from custom_components.chevy_on_demand.enrollment import needs_enrollment
+
+    # Even an active disabled destination is read-only on this upgrade.
+    full = directory()
+    trip = full["NotificationTypes"][0]
+    trip["enabled"] = False
+    theft = deepcopy(trip)
+    theft.update(code="THEFT", status="INACTIVE")
+    theft["ContactMechanisms"][0]["ContactMechanismDetails"].pop()
+    full["NotificationTypes"].append(theft)
+    active = {"NotificationTypes": full["NotificationTypes"][1:2]}
+    record = {"enrollment": {"policy": 2, "status": "no_changes", "categories": {
+        TRIP: "outside_active_list", "THEFT": "outside_active_list", "CHARGING": "scope_unverified",
+    }}}
+    assert needs_enrollment(record)
+    api = push_api.Notifications(SimpleNamespace(auth=SimpleNamespace(session=object(), device_id=DEVICE)), VIN)
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    review = Enrollment(receiver())
+    with patch.object(push_api, "request_json", AsyncMock(side_effect=[active, full])) as send:
+        await review.run(record, api, None)
+        assert [call.args[1] for call in send.await_args_list] == ["GET", "GET"]
+    assert review.status == "no_changes" and review.read_only
+    assert review.categories[TRIP] == "outside_active_list"
+    assert review.categories["THEFT"] == "inactive"
+    assert TRIP not in review.contact_flags
+    assert review.catalog_details[TRIP] == {
+        "status": "not_reported", "scope": "Vehicle", "category_enabled": False,
+        "ha_contact": "matched", "ha_contact_enabled": False, "unique_contact_id": True,
+    }
+    assert review.catalog_details["THEFT"]["status"] == "INACTIVE"
+    assert review.catalog_details["THEFT"]["ha_contact"] == "missing"
+    assert not needs_enrollment(record)
+    restored = Enrollment(receiver())
+    restored.restore(record)
+    assert restored.summary() == review.summary()
+    for private in ("private-phone-id", DEVICE, VIN, "other-installation", "profile", "123"):
+        assert private not in str((record, restored.summary()))
+
+
+@pytest.mark.parametrize("case", ["duplicate", "shared_id", "foreign", "conflict"])
+def test_supplemental_details_never_hide_ambiguity(case):
+    full = directory()
+    trip = full["NotificationTypes"][0]
+    phone, ha = trip["ContactMechanisms"][0]["ContactMechanismDetails"]
+    if case == "duplicate":
+        full["NotificationTypes"].append(deepcopy(trip))
+    if case == "shared_id":
+        phone["id"] = ha["id"]
+    if case == "foreign":
+        trip["vin"] = VIN[:-1] + "5"
+    if case == "conflict":
+        trip.update(status="ACTIVE", notificationTypeStatus="INACTIVE")
+    prefs = parse(full)
+    assert TRIP not in prefs.ids
+    detail = prefs.details[TRIP]
+    if case == "foreign":
+        assert detail["ha_contact"] == "unverified" and detail["ha_contact_enabled"] is None
+    elif case == "shared_id":
+        assert detail["unique_contact_id"] is False
+    else:
+        assert detail["status"] == "ambiguous"

@@ -17,7 +17,7 @@ from custom_components.chevy_on_demand.push_api import Notifications
 from custom_components.chevy_on_demand.vehicle import VehicleClient
 
 VIN = "1GC00000000001234"
-DEVICE = str(uuid4())
+DEVICE = "a" + str(uuid4())[1:]  # Ensure the uppercase fixture always differs.
 PERSON = "fictional-person"
 CAR = "synthetic-car"
 STARTED = "charging.started"
@@ -152,3 +152,97 @@ async def test_missing_ev_identity_leaves_charging_read_only():
     send.assert_not_awaited()
     assert manager.ev_status == "unavailable"
     assert manager.categories["CHARGING"] == "enabled"
+
+
+def previous_record():
+    return {"enrollment": {"policy": 2, "status": "no_changes", "categories": {"CHARGING": "enabled"},
+                           "ev_status": "unavailable"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["normal", "value_only", "no_success", "uppercase"])
+async def test_0521_ev_review_read_only_even_when_an_alert_is_off(variant):
+    response = settings()
+    if variant == "value_only":
+        contact = response["results"][0]["contacts"][0]
+        contact["contactValue"] = contact.pop("contactNumber")
+    if variant == "uppercase":
+        response["results"][0]["contacts"][0]["contactNumber"] = DEVICE.upper()
+    if variant == "no_success":
+        del response["success"]
+    manager = enrollment()
+    record = previous_record()
+    with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
+        await manager.run(record, client_api(), charging())
+        assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.ev_status == "checked" and manager.ev_error == {}
+    assert manager.ev_alerts[STARTED] == "disabled"
+    assert manager.ev_confirmed == [] and not needs_enrollment(record)
+    assert all(value not in str(record) for value in (PERSON, CAR, DEVICE, VIN))
+    if variant != "normal":
+        with pytest.raises(CloudError):
+            alerts.alert_states(response, (PERSON, CAR, DEVICE), VIN)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "stage", "reason"), [
+    (CloudError(403, reason="secret-value"), "lookup", "http_error"),
+    (CloudError(429), "lookup", "http_error"),
+    (TimeoutError("secret-value"), "lookup", "transport"),
+    (ValueError("secret-value"), "lookup", "unexpected_error"),
+    ({"success": False, "message": "secret-value"}, "response", "ev_preferences_failed"),
+    ({"success": True, "results": None}, "contacts", "invalid_results"),
+    ({"success": True, "results": []}, "contacts", "no_known_alerts"),
+])
+async def test_error_projection_and_restore(error, stage, reason):
+    record = previous_record()
+    manager = enrollment()
+    with patch.object(alerts, "request_json", AsyncMock(side_effect=[error])) as send:
+        await manager.run(record, client_api(), charging())
+        assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.ev_status == "unavailable"
+    assert manager.ev_error["stage"] == stage and manager.ev_error["reason"] == reason
+    if isinstance(error, CloudError):
+        assert manager.ev_error["http_status"] == error.status
+    assert "secret-value" not in str((record, manager.summary(), manager.push.store.async_save.await_args))
+    restored = enrollment()
+    restored.restore(record)
+    assert restored.summary() == manager.summary()
+    record["enrollment"]["ev_error"].update(reason="secret-value", http_status="secret-value")
+    record["enrollment"]["catalog_details"] = {"THEFT": {"ha_contact": "secret-value", "raw": PERSON}}
+    restored.restore(record)
+    assert "secret-value" not in str(restored.summary()) and PERSON not in str(restored.summary())
+
+
+@pytest.mark.asyncio
+async def test_read_only_guard_and_session_failure():
+    api = client_api()
+    with patch.object(alerts, "request_json", AsyncMock(return_value=settings())) as send:
+        ev = alerts.EVNotifications(api, read_only=True)
+        await ev.lookup()
+        with pytest.raises(CloudError):
+            await ev.enable(STARTED)
+        assert send.await_count == 1
+        api.client._ev_session = AsyncMock(side_effect=CloudError(403))
+        manager = enrollment()
+        await manager.run(previous_record(), api, charging())
+        assert manager.ev_error == {"stage": "ev_session", "reason": "http_error", "http_status": 403}
+        assert send.await_count == 1
+
+
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("contactNumber", "different-device", "contact_number_mismatch"),
+    ("contactValue", "different-device", "contact_value_mismatch"),
+    ("contactType", "SMS", "not_push"),
+    ("contactNumber", None, "missing_contact_number"),
+])
+@pytest.mark.asyncio
+async def test_read_only_review_rejects_conflicting_contact_fields(field, value, reason):
+    manager = enrollment()
+    response = settings()
+    response["results"][0]["contacts"][0][field] = value
+    with patch.object(alerts, "request_json", AsyncMock(return_value=response)) as send:
+        await manager.run(previous_record(), client_api(), charging())
+    assert send.await_count == 1 and send.await_args.args[1] == "GET"
+    assert manager.ev_alerts == {} and manager.ev_status == "unavailable"
+    assert manager.ev_error == {"stage": "contacts", "reason": reason}

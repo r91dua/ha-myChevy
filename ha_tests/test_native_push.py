@@ -1716,3 +1716,42 @@ async def test_upgrade_verified_enrollment_without_renewing_receiver(hass):
         net.reads.assert_awaited_once()
         post.assert_awaited_once_with(before, "EMER_ALERT")
         await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_0521_diagnostic_upgrade_stays_read_only_across_reloads(hass):
+    """A saved receiver gets a fresh snapshot once without replacing its registration."""
+    with network() as net, patch.object(push.Notifications, "enable_contact", AsyncMock()) as edit:
+        entry = await login(hass)
+        await asyncio.wait_for(net.clients.get(), 2)
+        storage = push.push_store(hass, entry)
+        record = await storage.async_load()
+        record["enrollment"] = {"policy": 2, "status": "no_changes", "ev_status": "unavailable",
+                                "categories": {"THEFT": "outside_active_list"}}
+        await storage.async_save(record)
+        active = push_api.Preferences(True, True, {"THEFT": "not_listed"})
+        listing = push_api.Preferences(True, True, {"THEFT": "category_disabled"},
+                                       details={"THEFT": {"ha_contact": "missing", "category_enabled": False}})
+        net.lookup.side_effect = [active, listing]
+        sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_preferences")
+        with (
+            patch.object(VehicleClient, "_vehicle_token", AsyncMock(return_value="fixture")),
+            patch.object(VehicleClient, "_ev_session", AsyncMock(side_effect=CloudError(403))) as session,
+        ):
+            for _ in range(2):
+                assert await hass.config_entries.async_reload(entry.entry_id)
+                await asyncio.wait_for(net.clients.get(), 2)
+                async with asyncio.timeout(2):
+                    while not hass.states.is_state(sensor, "no_changes"):
+                        await asyncio.sleep(0.01)
+                attributes = hass.states.get(sensor).attributes
+                assert attributes["read_only"] is True
+                assert attributes["catalog_details"]["THEFT"]["ha_contact"] == "missing"
+                assert attributes["ev_error"] == {"stage": "ev_session", "reason": "http_error", "http_status": 403}
+                assert entry.runtime_data.push.connected
+            session.assert_awaited_once()
+        edit.assert_not_awaited()
+        net.google.assert_awaited_once()
+        net.register.assert_awaited_once()
+        assert net.lookup.await_count == 4
+        net.reads.assert_awaited_once()
+        await hass.config_entries.async_unload(entry.entry_id)

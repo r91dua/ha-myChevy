@@ -107,3 +107,11 @@ Trip Insights has its own toggle. With a device contact it uses a one-item PUT w
 The GM One EV notification screen uses the session person and vehicle IDs and filters push contacts by installation ID. Require the returned contact number to match HA before setting one alert. Preserve news and the scheduled reminder. Check each readback before continuing. Preserve cooldowns, bound outcomes to known labels and avoid persisting session identity. These new paths have offline coverage only.
 
 Upgrade a successful 0.5.20 record once. Revisit previously unlisted, unscoped or missing-contact categories and check separate EV alerts. Preserve previously enrolled choices, avoid retrying ambiguous writes, and store the policy version before a write. Neither enrollment nor catalog discovery schedules recurring requests.
+
+## Review a 0.5.21 receiver without changing preferences in 0.5.22
+
+The Android trip toggle includes a category-level enable flag even when it supplies a contact ID. Theft uses the ordinary preference editor, which also sets that flag. The wider catalog on one vehicle contained both types outside the active list. A listed type, a contact ID or an absent status cannot prove activation would preserve the shared preference. Never turn the wider catalog into a write plan. Report the shared switch and HA contact flag separately.
+
+A successful policy 2 record gets one read-only check. Skip both the ordinary category update loop and the EV update loop. Keep the independent EV write guard in place. Store a policy 3 snapshot so restarting does not replay the check. The read-only flag describes this pass only. Keep the existing rules for new receivers, direct 0.5.20 upgrades and interrupted writes.
+
+The earlier prototype recorded charging alert flags but did not retain the complete reply. The inspected app sends the installation ID as `contactValue` on lookup and uses `contactNumber` for edits. Diagnostic reads can accept a matching value alone, case variations of a UUID or omitted success with validated results. Conflicting destinations, explicit failures and malformed responses still stop processing. Never promote these compatibility cases into authorization for a write. Keep error stages, reasons, category labels and HTTP status bounded on capture and restore.
