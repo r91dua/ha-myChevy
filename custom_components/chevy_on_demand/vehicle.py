@@ -396,6 +396,7 @@ class VehicleClient:
     def __init__(self, auth: GMAuth) -> None:
         self.auth = auth
         self._ev_sessions: dict[str, EVSession] = {}
+        self._ev_generation = 0
         self._ev_pid = correlation_id()
         self._ev_diagnostics: dict[str, dict[str, str | bool]] = {}
 
@@ -515,6 +516,12 @@ class VehicleClient:
         return ev_params(vin, self.auth.device_id, sid, self._ev_pid)
 
     async def _ev_session(self, mobile_token: str, vin: str) -> EVSession:
+        # Upgrades and ordinary renewals both change the bearer used for GM One.
+        generation = self.auth.mobile_generation
+        if generation != self._ev_generation:
+            self._ev_sessions.clear()
+            self._ev_diagnostics.clear()
+            self._ev_generation = generation
         current = self._ev_sessions.get(vin)
         if current and monotonic() < current.expires:
             return current
@@ -522,11 +529,13 @@ class VehicleClient:
         self._ev_sessions.pop(vin, None)
         self._ev_diagnostics.pop(vin, None)
         session = await self._open_ev_session(mobile_token, vin)
+        if generation != self.auth.mobile_generation:
+            raise CloudError(stage="ev_session", reason="mobile_token_changed")
         self._store_session(vin, session)
         return session
 
     async def _open_ev_session(self, mobile_token: str, vin: str) -> EVSession:
-        """Open GM One without sharing the session with other operations."""
+        """Open GM One for the current mobile token and selected vehicle."""
         sid = correlation_id()
         metadata = ResponseMetadata()
         response = await request_json(
@@ -611,15 +620,16 @@ class VehicleClient:
         command_url = _command_url(command, vin, legacy=legacy)
         uses_ev_session = command in EV_COMMAND_ACTIONS
         if uses_ev_session:
-            grant = await self.auth.charge_limit_token(token, vin) if command == Command.SET_LIMIT else None
-            if grant and grant.separate_session:
-                # A one-command grant and its EV session stay local to this call.
-                token = grant.token
-                session = await self._open_ev_session(token, vin)
-            else:
+            if command == Command.SET_LIMIT:
+                token = await self.auth.charge_limit_token(token, vin)
+            try:
                 session = await self._ev_session(token, vin)
-            if grant and monotonic() >= grant.expires:
-                raise CloudError(reason="priv_scope_expired")
+            except CloudError as err:
+                if command == Command.SET_LIMIT and err.status in (401, 403):
+                    await self.auth.reject_access_token(token)
+                raise
+            if command == Command.SET_LIMIT:
+                self.auth.check_charge_limit_token(token)
             vehicle_id = session.vehicle_id
             body = {"vehicleId": vehicle_id, "clientRequestId": str(uuid4())}
             if command == Command.SET_LIMIT:
@@ -644,6 +654,8 @@ class VehicleClient:
             except CloudError as err:
                 if err.status in (401, 403) and self._ev_sessions.get(vin) is session:
                     self._ev_sessions.pop(vin, None)
+                    if command == Command.SET_LIMIT:
+                        await self.auth.reject_access_token(token)
                 raise
             receipt = _ev_receipt(response, body["clientRequestId"], vin, vehicle_id)
             self._accept_ev_header(vin, session, metadata.ev_token)

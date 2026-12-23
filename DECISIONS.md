@@ -131,3 +131,11 @@ On the test Equinox, all ten 0.5.23 EV rows had a contact value matching HA and 
 For a read-only review, accept a different UUID only if it equals the CHARGING ID from this pass and the same contact's `contactValue` matches the installation. A matching `deviceId` alone cannot substitute for that value here. Continue to reject mixed contacts and conflicting identities. Report `matched_by: contact_value` with `number_matches_charging_id: true`. Never infer a flag from the match or use it for enrollment or write verification.
 
 Completed policies 2 through 4 receive a one-time policy 5 review. The test vehicle also showed other app destinations enabled for both individual trips and theft while the shared categories were disabled. Leave both shared switches alone. A reported setting cannot confirm delivery to any receiver.
+
+## Share the verified mobile grant after a charge-limit change in 0.5.25
+
+This supersedes the single-command token lifetime in 0.5.19. The Android client stores the scope and expiry with the mobile session and checks for an existing grant. A charge target worked on the test Equinox with per-command authorization. Shared use in HA has offline coverage only.
+
+Keep one in-memory mobile token per entry. Only an eligible target can trigger the upgrade. Validate the selected VIN, lifetime and explicit grants for all base scopes plus `priv` before replacing the token under the account lock. Preserve the existing token on an incomplete or refused upgrade. Honor account revocation and cooldowns. Other calls, including background reads, reuse the current grant. Normal renewal requests only the ordinary scopes. Never save the mobile token or request a background privilege upgrade.
+
+Use the mobile generation to avoid pairing a new bearer with an old GM One session. Discard a late session if the mobile token changed during login. Check the target authorization again immediately before submitting. A 401 or 403 opening GM One for a target or submitting that target discards the rejected bearer without replaying the command. The next independent operation can renew normally.

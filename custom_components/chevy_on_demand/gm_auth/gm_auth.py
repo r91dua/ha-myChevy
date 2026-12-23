@@ -51,15 +51,6 @@ def _priv_scope_label(scope: object) -> str:
     return "present" if "priv" in scope.split() else "absent"
 
 
-@dataclass(frozen=True, repr=False)
-class ChargeLimitToken:
-    """A separate grant must never share a cached GM One session."""
-
-    token: str
-    expires: float
-    separate_session: bool
-
-
 @dataclass
 class BrowserAttempt:
     """In-memory PKCE challenge bound to one Home Assistant flow."""
@@ -136,6 +127,8 @@ class GMAuth:
         self._lock = asyncio.Lock()
         self._gm_token = ""
         self._gm_expires = 0.0
+        # EV sessions can track a bearer replacement without keeping a copy.
+        self.mobile_generation = 0
         self._gm_priv_scope = "unknown"
         self.charge_limit_priv = "not_requested"
         self.authorized_vins: list[str] = []
@@ -275,6 +268,7 @@ class GMAuth:
         """Discard the bearer GM rejected while preserving a concurrent renewal."""
         async with self._lock:
             if self._gm_token == token:
+                self.mobile_generation += 1
                 self._gm_token = ""
                 self._gm_expires = 0.0
                 self._gm_priv_scope = "unknown"
@@ -352,16 +346,34 @@ class GMAuth:
             if error.invalid_grant or error.status in (401, 403):
                 raise AuthError from None
             raise
+        return self._install_mobile_token(result)
+
+    def _install_mobile_token(self, result: dict[str, Any], *, upgrade_vin: str | None = None) -> str:
+        """Validate before replacing the one shared mobile token under the account lock."""
         token, lifetime, vins = self._parse_mobile_token(result)
+        scope = result.get("scope")
+        grant = _priv_scope_label(scope)
+        if upgrade_vin is not None:
+            if upgrade_vin not in vins:
+                raise CloudError(reason="vehicle_not_authorized")
+            if grant != "present":
+                self.charge_limit_priv = grant
+                raise CloudError(reason="priv_scope_unconfirmed")
+            # A priv-only grant cannot serve the next vehicle or notification read.
+            if not set(GM_TOKEN_SCOPE.split()).issubset(scope.split()):
+                raise CloudError(reason="incomplete_mobile_scope")
+            self.charge_limit_priv = "present"
+
+        self.mobile_generation += 1
         self.authorized_vins = vins
         self._gm_token = token
         self._gm_expires = time.monotonic() + lifetime
-        self._gm_priv_scope = _priv_scope_label(result.get("scope"))
+        self._gm_priv_scope = grant
         return token
 
     @staticmethod
     def _parse_mobile_token(result: dict[str, Any]) -> tuple[str, float, list[str]]:
-        """Validate both exchange responses without installing a command token."""
+        """Validate the mobile response before changing session state."""
         token = result.get("access_token")
         try:
             lifetime = float(result["expires_in"])
@@ -401,8 +413,8 @@ class GMAuth:
         # list only selects what to request; GM authorizes every request itself.
         return token, lifetime, list(dict.fromkeys(vins))
 
-    async def charge_limit_token(self, current: str, vin: str) -> ChargeLimitToken:
-        """Authorize one eligible target change. Never replace the general bearer."""
+    async def charge_limit_token(self, current: str, vin: str) -> str:
+        """Upgrade only for an eligible target. Ordinary renewal requests the base scopes."""
         async with self._lock:
             self.charge_limit_priv = "failed"
             now = self._check_session()
@@ -410,7 +422,7 @@ class GMAuth:
                 raise CloudError(reason="vehicle_not_authorized")
             if self._gm_priv_scope == "present":
                 self.charge_limit_priv = "existing"
-                return ChargeLimitToken(current, self._gm_expires, separate_session=False)
+                return current
 
             try:
                 await self._persist()
@@ -426,10 +438,10 @@ class GMAuth:
                     self._blocked_until = time.monotonic() + delay
                 raise
 
-    async def _charge_limit_exchange(self, vin: str) -> ChargeLimitToken:
+    async def _charge_limit_exchange(self, vin: str) -> str:
         try:
             result = await self._request_mobile_token(f"{GM_TOKEN_SCOPE} priv")
-            token, lifetime, vins = self._parse_mobile_token(result)
+            return self._install_mobile_token(result, upgrade_vin=vin)
         except CloudError as error:
             error.stage = "charge_limit_auth"
             if error.invalid_grant:
@@ -438,13 +450,11 @@ class GMAuth:
                 self.charge_limit_priv = "denied"
             raise
 
-        if vin not in vins:
-            raise CloudError(reason="vehicle_not_authorized", stage="charge_limit_auth")
-        grant = _priv_scope_label(result.get("scope"))
-        self.charge_limit_priv = grant
-        if grant != "present":
-            raise CloudError(reason="priv_scope_unconfirmed")
-        return ChargeLimitToken(token, time.monotonic() + lifetime, separate_session=True)
+    def check_charge_limit_token(self, token: str) -> None:
+        """Opening GM One can outlast the grant or overlap another token exchange."""
+        if (self._revoked or token != self._gm_token or self._gm_priv_scope != "present"
+                or time.monotonic() >= self._gm_expires):
+            raise CloudError(reason="priv_scope_expired")
 
     async def notification_identity(self, bearer: str) -> tuple[str, str]:
         """Use only the current account and the GM bearer issued for this session."""
@@ -474,6 +484,7 @@ class GMAuth:
         """Prevent an in-flight rotation from recreating an unlinked token file."""
         async with self._lock:
             self._revoked = True
+            self.mobile_generation += 1
             self.refresh_token = self._ms_token = self._gm_token = ""
             self._gm_priv_scope = "unknown"
             self.save = None

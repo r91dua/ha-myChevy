@@ -15,6 +15,7 @@ EV_VERSION = f"{APP_VERSION}.8209"
 # Both the charging read and the command status are visible in HA history.
 # Only report fixed labels, never GM's login fields, headers or decoder errors.
 _SESSION_FAILURES = {
+    "mobile_token_changed": "GM authorization changed while the EV session was opening",
     "transport": "EV session connection failed or timed out",
     "invalid_json": "EV session response was not valid JSON",
     "unexpected_payload": "Unexpected EV session response format",

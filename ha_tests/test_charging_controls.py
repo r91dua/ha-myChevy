@@ -145,15 +145,26 @@ async def test_charge_target_reuses_ev_context_until_refusal_then_opens_a_new_se
         CloudError(403, stage="ev_command"), ev_login(related), read,
     ])
     vehicle = client()
-    with patch("custom_components.chevy_on_demand.vehicle.request_json", request):
+    with (
+        patch("custom_components.chevy_on_demand.vehicle.request_json", request),
+        patch.object(vehicle.auth, "_ensure_account_token", AsyncMock()),
+        patch.object(vehicle.auth, "_request_mobile_token", return_value={
+            "access_token": jwt.encode({"vehs": [{"vin": VIN}]}, token_bytes(32), algorithm="HS256"),
+            "expires_in": 3600, "scope": "onstar gmoc user msso",
+        }) as renew,
+    ):
         await vehicle.metrics(VIN)
         with pytest.raises(CloudError) as rejected:
             await vehicle.send(VIN, Command.SET_LIMIT, 90)
         assert rejected.value.status == 403
         assert VIN not in vehicle._ev_sessions
         assert request.await_count == 4
+        assert vehicle.auth.gm_priv_scope == "unknown"
+        renew.assert_not_awaited()
         # Only an independent user read may open a new session here.
         await vehicle.metrics(VIN)
+        renew.assert_awaited_once_with("onstar gmoc user msso")
+        assert vehicle.auth.gm_priv_scope == "absent"
     init, first, details, post, renewed, last = request.await_args_list
     assert details.kwargs["headers"]["app-version"] == "8.24.0"
     assert init.kwargs["data"]["vehicleVIN"] == VIN

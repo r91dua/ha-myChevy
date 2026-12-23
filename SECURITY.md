@@ -26,9 +26,9 @@ The integration requests private file permissions and atomic writes for its HA s
 
 ## GM mobile scope diagnostic
 
-An eligible charge-limit change can request broader GM account access. This applies to automations as well as manual changes. Restrict access to the number entity. HA uses any separate bearer and its EV session only for that operation. It never adds them to the ordinary token or EV caches. GM controls the grant, its lifetime and the final command decision.
+An eligible charge-limit change can request broader GM account access. This applies to automations as well as manual changes. Restrict access to the number entity. A successful upgrade replaces the entry's in-memory mobile token. Subsequent requests, including background reads and GM notification management, carry the additional permission until renewal, rejection or restart. Ordinary renewal requests the base scopes. Neither the mobile token nor its GM One session is saved to disk. GM controls the grant, its lifetime and the final command decision.
 
-The GM command catalog exposes fixed labels for the ordinary mobile scope (`gm_priv_scope`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
+The GM command catalog exposes fixed labels for the current mobile scope (`gm_priv_scope`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
 
 ## GM One EV sessions
 

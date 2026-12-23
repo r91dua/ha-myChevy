@@ -36,7 +36,7 @@ def settings(enabled=False):
 
 
 def client_api():
-    client = VehicleClient(SimpleNamespace(device_id=DEVICE, session=object()))
+    client = VehicleClient(SimpleNamespace(device_id=DEVICE, session=object(), mobile_generation=0))
     client._vehicle_token = AsyncMock(return_value="mobile")
     session = EVSession.from_response({"results": [{
         "loginResponse": {"token": "opaque"},
