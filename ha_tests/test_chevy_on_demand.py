@@ -387,11 +387,13 @@ async def test_manual_refresh_status_reports_running_and_errors(hass: HomeAssist
         assert entry.runtime_data.update_interval is None
 
 
-def install_mobile_grant(auth: GMAuth, scope="present"):
+def install_mobile_grant(auth: GMAuth, *, privileged=True):
     """Model a current mobile grant in transport tests that skip login."""
     auth._gm_token = "fixture-mobile-token"
     auth._gm_expires = monotonic() + 3600
-    auth._gm_priv_scope = scope
+    auth._gm_scopes = frozenset({"onstar", "gmoc", "user", "msso"})
+    if privileged:
+        auth._gm_scopes |= {"priv"}
     auth.authorized_vins = [TEST_VIN]
     auth._ms_expires = time() + 3600
 
@@ -634,7 +636,7 @@ async def test_charge_limit_upgrades_shared_token_only_on_full_grant(hass, resul
         await hass.async_block_till_done()
         owner = entry.runtime_data
         auth = owner.client.auth
-        install_mobile_grant(auth, "absent")
+        install_mobile_grant(auth, privileged=False)
         owner.client._store_session(TEST_VIN, regular)
         owner.async_set_updated_data(Snapshot(capability=support))
         if label == "present":
@@ -667,11 +669,12 @@ async def test_charge_limit_upgrades_shared_token_only_on_full_grant(hass, resul
         await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_shared_grant_serves_reads_and_next_target_until_ordinary_renewal():
+@pytest.mark.parametrize("base", ["onstar gmoc user msso", "onstar gmoc user"])
+async def test_shared_grant_serves_reads_and_next_target_until_ordinary_renewal(base):
     auth = GMAuth(object(), "fixture", save=AsyncMock())
-    install_mobile_grant(auth, "absent")
+    auth._ms_expires = time() + 3600
     client = VehicleClient(auth)
-    base = "onstar gmoc user msso"
+    ordinary = mobile_exchange(base)
     upgrade, renewed = mobile_exchange(f"{base} priv"), mobile_exchange(base)
     token = upgrade["access_token"]
     login = {"results": [{"loginResponse": {"token": "ev-session"},
@@ -679,20 +682,25 @@ async def test_shared_grant_serves_reads_and_next_target_until_ordinary_renewal(
     reading = {"results": [{"vehicleId": "car", "soc": 70}]}
     support = ControlSupport({Command.SET_LIMIT: "eligible"})
     with (
-        patch.object(auth, "_request_mobile_token", side_effect=[upgrade, renewed]) as exchange,
+        patch.object(auth, "_request_mobile_token", side_effect=[ordinary, upgrade, renewed]) as exchange,
         patch.object(client, "capabilities", return_value=support),
         patch("custom_components.chevy_on_demand.vehicle.request_json",
               side_effect=[login, {}, reading, {"vehicles": []}, {}, login, reading]) as request,
     ):
         await client.send(TEST_VIN, Command.SET_LIMIT, 85)
         assert auth.gm_priv_scope == auth.charge_limit_priv == "present"
+        reports = auth.scope_diagnostics
+        expected_missing = [] if "msso" in base else ["msso"]
+        assert reports["ordinary"]["missing"] == reports["privileged"]["missing"] == expected_missing
         # A late refusal from a read using the previous bearer cannot evict this one.
-        await auth.reject_access_token("fixture-mobile-token")
+        await auth.reject_access_token(ordinary["access_token"])
         await client.metrics(TEST_VIN)
         await client.vehicles()
         await client.send(TEST_VIN, Command.SET_LIMIT, 80)
         assert auth.charge_limit_priv == "existing"
-        exchange.assert_awaited_once_with(f"{base} priv")
+        assert [call.args[0] for call in exchange.await_args_list] == [
+            "onstar gmoc user msso", "onstar gmoc user msso priv",
+        ]
         init, first, read, garage, second = request.await_args_list
         assert init.kwargs["data"]["token"] == token
         assert garage.kwargs["headers"]["authorization"] == f"Bearer {token}"
@@ -701,16 +709,51 @@ async def test_shared_grant_serves_reads_and_next_target_until_ordinary_renewal(
 
         auth._gm_expires = monotonic() + 30
         await client.metrics(TEST_VIN)
-        assert exchange.await_count == 2 and exchange.await_args.args == (base,)
+        assert exchange.await_count == 3 and exchange.await_args.args == ("onstar gmoc user msso",)
         assert auth.gm_priv_scope == "absent"
         assert request.await_args_list[5].kwargs["data"]["token"] == renewed["access_token"]
         assert request.await_args.kwargs["headers"]["x-gm-mobiletoken"] == renewed["access_token"]
         auth.save.assert_not_awaited()
 
 
+@pytest.mark.parametrize("missing", ["onstar", "gmoc", "user", "msso", "fixture-unlisted"])
+async def test_upgrade_must_preserve_every_grant_even_if_hidden_from_catalog(missing):
+    auth = GMAuth(object(), "fixture")
+    auth._ms_expires = time() + 3600
+    base = ["onstar", "gmoc", "user", "msso", "fixture-unlisted"]
+    ordinary = mobile_exchange(" ".join(base))
+    reduced = mobile_exchange("priv " + " ".join(word for word in base if word != missing))
+    complete = mobile_exchange("priv user msso fixture-unlisted gmoc onstar user")
+    with patch.object(auth, "_request_mobile_token", side_effect=[ordinary, reduced, complete]):
+        token = await auth.access_token()
+        generation = auth.mobile_generation
+        with pytest.raises(CloudError) as exc:
+            await auth.charge_limit_token(token, TEST_VIN)
+        assert exc.value.reason == "incomplete_mobile_scope"
+        assert await auth.access_token() == token and auth.mobile_generation == generation
+        assert auth.gm_priv_scope == "absent"
+        assert "fixture-unlisted" not in repr(auth.scope_diagnostics)
+        assert await auth.charge_limit_token(token, TEST_VIN) == complete["access_token"]
+        assert "fixture-unlisted" not in repr(auth.scope_diagnostics)
+
+
+@pytest.mark.parametrize("scope", [None, "", "onstar,user", ["onstar", "user"]])
+async def test_unreadable_ordinary_grant_cannot_authorize_a_replacement(scope):
+    auth = GMAuth(object(), "fixture")
+    auth._ms_expires = time() + 3600
+    with patch.object(auth, "_request_mobile_token", return_value=mobile_exchange(scope)) as exchange:
+        token = await auth.access_token()
+        with pytest.raises(CloudError) as exc:
+            await auth.charge_limit_token(token, TEST_VIN)
+        assert exc.value.reason == "ordinary_scope_unconfirmed"
+        assert await auth.access_token() == token
+        assert auth.gm_priv_scope == "unknown"
+        exchange.assert_awaited_once_with("onstar gmoc user msso")
+
+
 async def test_mobile_replacement_during_ev_login_discards_late_session():
     auth = GMAuth(object(), "fixture")
-    install_mobile_grant(auth, "absent")
+    install_mobile_grant(auth, privileged=False)
     client = VehicleClient(auth)
 
     async def reject_during_login(token, vin):
@@ -733,7 +776,7 @@ async def test_mobile_replacement_during_ev_login_discards_late_session():
 @pytest.mark.parametrize("failure", [CloudError(429, retry_after=90), CloudError(400, oauth_error="invalid_grant")])
 async def test_charge_limit_exchange_honors_throttling_and_revocation(failure):
     auth = GMAuth(object(), "fixture")
-    install_mobile_grant(auth, "unknown")
+    install_mobile_grant(auth, privileged=False)
     expected = AuthError if failure.invalid_grant else CloudError
     with patch("custom_components.chevy_on_demand.gm_auth.gm_auth.request_json", side_effect=failure) as exchange:
         with pytest.raises(expected):
@@ -746,7 +789,7 @@ async def test_charge_limit_exchange_honors_throttling_and_revocation(failure):
 @pytest.mark.parametrize("command", [Command.SET_LIMIT, Command.CHARGE_NOW, Command.STOP_CHARGING, Command.LOCK])
 async def test_no_priv_exchange_for_blocked_target_or_other_commands(command):
     auth = GMAuth(object(), "fixture")
-    install_mobile_grant(auth, "absent")
+    install_mobile_grant(auth, privileged=False)
     client = VehicleClient(auth)
     client._store_session(TEST_VIN, EVSession("ev", "car", monotonic() + 600, "sid", "globalb"))
     status = "requires additional authorization" if command == Command.SET_LIMIT else "eligible"
@@ -768,7 +811,7 @@ async def test_no_priv_exchange_for_blocked_target_or_other_commands(command):
 
 async def test_grant_expiring_during_ev_login_stops_before_target_write():
     auth = GMAuth(object(), "fixture")
-    install_mobile_grant(auth, "unknown")
+    install_mobile_grant(auth, privileged=False)
     client = VehicleClient(auth)
     support = ControlSupport({Command.SET_LIMIT: "eligible"})
     session = EVSession("temporary", "car", monotonic() + 600, "sid", "globalb")

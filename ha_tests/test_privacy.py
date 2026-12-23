@@ -8,7 +8,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.chevy_on_demand import DOMAIN, async_setup_entry
 from custom_components.chevy_on_demand.gm_auth import BrowserAttempt
-from custom_components.chevy_on_demand.gm_auth.gm_auth import _priv_scope_label
+from custom_components.chevy_on_demand.gm_auth.gm_auth import _granted_scopes, _priv_scope_label
 from custom_components.chevy_on_demand.gm_auth.constants import AUTH_REDIRECT_URI
 from custom_components.chevy_on_demand.gm_auth.scope_diagnostics import UPGRADE_SCOPE, scope_report
 from custom_components.chevy_on_demand.http import AuthError
@@ -31,7 +31,7 @@ from custom_components.chevy_on_demand.storage import (
     ('"priv"', "unknown"),
 ])
 def test_priv_scope_requires_an_exact_grant(scope, expected):
-    assert _priv_scope_label(scope) == expected
+    assert _priv_scope_label(_granted_scopes(scope)) == expected
 
 
 @pytest.mark.parametrize("invalid", [None, "", "priv,onstar", "priv\nuser", ["priv"], {"priv": True}])

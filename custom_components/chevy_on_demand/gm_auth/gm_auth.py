@@ -43,13 +43,17 @@ from .scope_diagnostics import UPGRADE_SCOPE, ScopeReport, response_words, scope
 SaveToken = Callable[[str], Awaitable[None]]
 
 
-def _priv_scope_label(scope: object) -> str:
-    """Report only an exact grant in the exchange response, never requested scopes."""
-    # Missing or ambiguous metadata is not evidence that GM withheld a grant.
+def _granted_scopes(scope: object) -> frozenset[str] | None:
+    """Retain the complete grant only in memory, separate from filtered diagnostics."""
     words = response_words(scope)
-    if words is None:
+    return frozenset(words) if words else None
+
+
+def _priv_scope_label(scopes: frozenset[str] | None) -> str:
+    """A missing or ambiguous response cannot establish a grant."""
+    if scopes is None:
         return "unknown"
-    return "present" if "priv" in words else "absent"
+    return "present" if "priv" in scopes else "absent"
 
 
 @dataclass
@@ -130,7 +134,7 @@ class GMAuth:
         self._gm_expires = 0.0
         # EV sessions can track a bearer replacement without keeping a copy.
         self.mobile_generation = 0
-        self._gm_priv_scope = "unknown"
+        self._gm_scopes: frozenset[str] | None = None
         self._scope_reports: dict[str, ScopeReport] = {}
         self.charge_limit_priv = "not_requested"
         self.authorized_vins: list[str] = []
@@ -269,7 +273,7 @@ class GMAuth:
         """Describe the current GM token for display only. Never authorize a request here."""
         if self._revoked or not self._gm_token or time.monotonic() >= self._gm_expires:
             return "unknown"
-        return self._gm_priv_scope
+        return _priv_scope_label(self._gm_scopes)
 
     async def reject_access_token(self, token: str, *, reauth_required: bool = False) -> None:
         """Discard the bearer GM rejected while preserving a concurrent renewal."""
@@ -278,7 +282,7 @@ class GMAuth:
                 self.mobile_generation += 1
                 self._gm_token = ""
                 self._gm_expires = 0.0
-                self._gm_priv_scope = "unknown"
+                self._gm_scopes = None
                 self.authorized_vins = []
                 if reauth_required:
                     self._revoked = True
@@ -305,7 +309,7 @@ class GMAuth:
                 if now + 60 < self._gm_expires:
                     return self._gm_token
                 # A failed renewal must not leave the previous grant on display.
-                self._gm_priv_scope = "unknown"
+                self._gm_scopes = None
                 await self._ensure_account_token()
                 return await self._exchange()
             except AuthError:
@@ -361,7 +365,7 @@ class GMAuth:
         """Validate before replacing the one shared mobile token under the account lock."""
         token, lifetime, vins, claims = self._parse_mobile_token(result)
         scope = result.get("scope")
-        grant = _priv_scope_label(scope)
+        granted = _granted_scopes(scope)
         if upgrade_vin is None:
             self._scope_reports["ordinary"] = scope_report(GM_TOKEN_SCOPE, scope, claims)
         else:
@@ -370,11 +374,12 @@ class GMAuth:
             # Capture the reason for an incomplete grant before rejecting it.
             # Never use the diagnostic lists or unverified claims to authorize.
             self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE, scope, claims)
-            if grant != "present":
-                self.charge_limit_priv = grant
+            if granted is None or "priv" not in granted:
+                self.charge_limit_priv = _priv_scope_label(granted)
                 raise CloudError(reason="priv_scope_unconfirmed")
-            # A priv-only grant cannot serve the next vehicle or notification read.
-            if not set(GM_TOKEN_SCOPE.split()).issubset(scope.split()):
+            # GM may omit a requested scope (such as msso) from both responses.
+            # Every permission actually held by the current token must survive.
+            if not self._gm_scopes or not self._gm_scopes.issubset(granted):
                 raise CloudError(reason="incomplete_mobile_scope")
             self.charge_limit_priv = "present"
 
@@ -382,7 +387,7 @@ class GMAuth:
         self.authorized_vins = vins
         self._gm_token = token
         self._gm_expires = time.monotonic() + lifetime
-        self._gm_priv_scope = grant
+        self._gm_scopes = granted
         return token
 
     @staticmethod
@@ -433,7 +438,9 @@ class GMAuth:
             now = self._check_session()
             if current != self._gm_token or vin not in self.authorized_vins or now >= self._gm_expires:
                 raise CloudError(reason="vehicle_not_authorized")
-            if self._gm_priv_scope == "present":
+            if not self._gm_scopes:
+                raise CloudError(reason="ordinary_scope_unconfirmed")
+            if "priv" in self._gm_scopes:
                 self.charge_limit_priv = "existing"
                 return current
 
@@ -466,7 +473,7 @@ class GMAuth:
 
     def check_charge_limit_token(self, token: str) -> None:
         """Opening GM One can outlast the grant or overlap another token exchange."""
-        if (self._revoked or token != self._gm_token or self._gm_priv_scope != "present"
+        if (self._revoked or token != self._gm_token or not self._gm_scopes or "priv" not in self._gm_scopes
                 or time.monotonic() >= self._gm_expires):
             raise CloudError(reason="priv_scope_expired")
 
@@ -500,7 +507,7 @@ class GMAuth:
             self._revoked = True
             self.mobile_generation += 1
             self.refresh_token = self._ms_token = self._gm_token = ""
-            self._gm_priv_scope = "unknown"
+            self._gm_scopes = None
             self._scope_reports.clear()
             self.save = None
             await delete()

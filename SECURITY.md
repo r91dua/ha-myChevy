@@ -30,7 +30,9 @@ An eligible charge-limit change can request broader GM account access. This appl
 
 The GM command catalog exposes fixed labels for the current mobile scope (`gm_priv_scope`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
 
-In 0.5.26, `gm_scope_diagnostics` exposes only the five recognized scope names for the ordinary and privileged exchanges. It filters the response and the unverified JWT `scope` and `scp` claims independently. Only the filtered comparison stays in memory. Recorder and history may retain the sensor attributes. The comparison contains no raw tokens, unknown scope strings, vehicle identifiers or other claims. For troubleshooting, share just this attribute.
+Starting in 0.5.27, HA keeps the complete set of granted permission names in memory alongside the current mobile token. The upgrade must include `priv` and preserve every granted permission, including names outside the five shown in HA. A missing or unreadable grant blocks replacement. HA excludes the full set from logs, entities and storage.
+
+`gm_scope_diagnostics` exposes only the five recognized scope names for the ordinary and privileged exchanges. It filters the response and the unverified JWT `scope` and `scp` claims independently. Recorder and history may retain the sensor attributes. The comparison contains no raw tokens, unknown scope strings, vehicle identifiers or other claims. For troubleshooting, share just this attribute.
 
 ## GM One EV sessions
 

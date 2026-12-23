@@ -145,3 +145,9 @@ Use the mobile generation to avoid pairing a new bearer with an old GM One sessi
 On the test Equinox the 0.5.25 upgrade reported `priv` but omitted at least one required ordinary scope. HA stopped before sending the target. The old diagnostic labels could not identify the missing permission. The new comparison has offline coverage only.
 
 Start a fresh comparison at each ordinary mobile exchange. Replace the privileged section on a new upgrade attempt. After validating the token and vehicle, record the filtered response before the scope checks can reject the replacement. Keep unavailable fields null. Limit every list to fixed names and keep the two JWT claims separate. A claim cannot substitute for a missing response permission. Keep the 0.5.25 authorization rules, avoid extra exchanges and exclude the comparison from the integration stores.
+
+## Preserve actual mobile permissions in 0.5.27
+
+On the test Equinox, GM reported `onstar gmoc user` for the ordinary exchange and added `priv` for the upgrade. Both responses omitted the requested `msso`. The 0.5.25 check incorrectly treated that omission as a lost permission. The revised comparison has offline coverage only.
+
+Keep the existing requests. Require the selected vehicle, a usable lifetime, an exact `priv` grant and every permission in the current token's exchange response. Compare case-sensitive sets under the account lock, including any names omitted from the filtered diagnostic lists. Never substitute the requested list, JWT claims or the catalog for the response. When the ordinary grant is unreadable, stop before requesting an upgrade. A failed comparison preserves the current token and EV session. Clear the in-memory grant on renewal, rejection and removal. A successful upgrade keeps the shared-token behavior introduced in 0.5.25.

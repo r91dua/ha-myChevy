@@ -149,6 +149,8 @@ class CommandManager:
                 return "Charge limit not sent because the GM authorization expired"
             case "priv_scope_unconfirmed":
                 return "Charge limit not sent because GM did not confirm the requested priv scope"
+            case "ordinary_scope_unconfirmed":
+                return "Charge limit not sent because HA could not verify the current GM permissions"
             case "incomplete_mobile_scope":
                 return "Charge limit not sent because the upgraded token lacks ordinary GM permissions"
             case "unexpected_command_response":

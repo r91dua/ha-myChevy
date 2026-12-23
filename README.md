@@ -206,13 +206,15 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 | `ev_session_expiry_format` | On a recognized JWT expiry, shows `seconds`, `milliseconds`, `seconds_string` or `milliseconds_string`. The label describes the last accepted expiry without exposing the token or its timestamp. |
 | `ev_session_rotated` | True if the session header differed from the login body or a later response changed the token during this session. |
 
-**Checking a failed upgrade.** On the test Equinox, 0.5.25 saw `priv` but the response omitted at least one ordinary permission. Version 0.5.26 keeps the same checks. After one intended charge-limit change, open `gm_scope_diagnostics` before restarting or renewing the session. Compare `ordinary.missing` and `privileged.missing` to see whether both exchanges omitted the same names.
+**Scope validation in 0.5.27.** HA still requests all five permissions for an upgrade. GM must return `priv` and every permission it actually granted to the current mobile token. On the test Equinox, GM omitted `msso` from both responses in 0.5.26. That combination now passes the local scope check. If GM grants `msso` on the ordinary token, the upgrade must preserve it too. HA keeps the current token and stops the change if it cannot read the ordinary grant or the upgrade loses a permission.
+
+After one intended charge-limit change, open `gm_scope_diagnostics` before restarting or renewing the session. Both `missing` lists can still show `msso` after a successful upgrade. Check **Last remote command** and the measured charge target separately to verify the vehicle response.
 
 | Field in each exchange | Meaning |
 | --- | --- |
 | `requested` | The ordinary request includes `onstar`, `gmoc`, `user` and `msso`. The upgrade adds `priv`. |
 | `returned` | Known permissions listed in GM's response `scope`. |
-| `missing` | Requested names absent from that response. An empty list means all requested names appeared. A null value means HA could not compare them. |
+| `missing` | Requested names absent from that response. This list alone cannot tell you whether the upgrade succeeded. An empty list means all requested names appeared. A null value means HA could not compare them. |
 | `jwt_scope` and `jwt_scp` | Known names from each access token claim, displayed separately. These claims are unverified and cannot grant permission. |
 
 Only those five names can appear. A missing or unreadable source shows `null`. A new ordinary exchange starts a fresh comparison. Reusing an existing grant makes no extra request. The comparison clears on integration reload or restart.

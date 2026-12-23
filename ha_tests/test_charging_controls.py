@@ -35,7 +35,7 @@ def client():
     auth = GMAuth(object(), "test-device")
     auth._gm_token = "fixture"
     auth._gm_expires = float("inf")
-    auth._gm_priv_scope = "present"
+    auth._gm_scopes = frozenset({"onstar", "gmoc", "user", "priv"})
     auth.authorized_vins = [VIN]
     return VehicleClient(auth)
 
