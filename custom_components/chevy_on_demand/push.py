@@ -16,7 +16,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from .command_push import CommandReply, subscription_reply
-from .enrollment import Enrollment
+from .enrollment import Enrollment, needs_enrollment
 from .ev_push import EVResponse, ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
@@ -195,7 +195,7 @@ class PushManager:
             return
         # Enrollment must neither delay FCM startup nor survive an unload.
         enrollment = None
-        if "enrollment" in record:
+        if not needs_enrollment(record):
             self.enrollment.restore(record)
         elif api is not None:
             enrollment = self.entry.async_create_background_task(

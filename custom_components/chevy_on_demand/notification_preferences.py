@@ -15,9 +15,11 @@ CATEGORIES = (
     "THEFT", "CONNECTED_CAMERA", "PROGNOSTIC_ALERT", "PROACTIVE_ALERT",
     "OVD", "SRVC_MAINTNCE", "DATA_USAGE_NOTFN", "TRIP_INSIGHT_MONTHLY",
 )
+TRIPS = ("TRIP_INSIGHT_INDIV", "TRIP_INSIGHT_MONTHLY")
+SCOPES = ("Vehicle", "Customer")
 STATES = (
     "enabled", "disabled", "not_listed", "no_ha_contact", "ambiguous", "unknown",
-    "scope_unverified", "category_disabled", "category_unknown", "inactive",
+    "scope_unverified", "category_disabled", "category_unknown", "inactive", "outside_active_list",
 )
 
 
@@ -26,6 +28,8 @@ class Preferences:
     present: bool
     charging: bool | None
     states: dict[str, str] = field(default_factory=dict, compare=False)
+    contact_flags: dict[str, bool] = field(default_factory=dict, compare=False, kw_only=True)
+    scopes: dict[str, str] = field(default_factory=dict, compare=False, kw_only=True)
     # These values exist only between the lookup and verification. Never include
     # them in the entity, the push store, logs or the notification journal.
     ids: dict[str, str | int] = field(default_factory=dict, repr=False, compare=False)
@@ -75,13 +79,22 @@ def _id_key(value):
     return key.lstrip("0") if key.isdigit() else key
 
 
-def _state(category, matches, vin, other_ids):
-    # The app also supports customer-wide settings and sends enabled=true
-    # even for contact patches. Never activate an entire category for a user.
-    if category.get("notificationtypecategory") != "Vehicle" or category.get("vin") not in (None, "", vin):
-        return "scope_unverified"
-    if category.get("status", "ACTIVE") != "ACTIVE":
+def _scope(category, vin):
+    """The app supplies a VIN for Vehicle types and omits it for Customer types."""
+    scope = category.get("notificationtypecategory")
+    if scope == "Vehicle" and category.get("vin") in (None, "", vin):
+        return scope
+    if (scope == "Customer" and category.get("code") not in TRIPS
+            and category.get("vin") in (None, "")):
+        return scope
+    return None
+
+
+def _state(category, matches, scope, other_ids):
+    if any(category.get(key, "ACTIVE") != "ACTIVE" for key in ("status", "notificationtypestatus")):
         return "inactive"
+    if scope is None:
+        return "scope_unverified"
     if not matches:
         return "no_ha_contact"
     if len(matches) != 1:
@@ -131,14 +144,25 @@ def preferences(data, device, vin, profile):
 
     states = {}
     ids = {}
+    scopes = {}
+    flags = {}
     for code in CATEGORIES:
         rows = categories.get(code, [])
         if len(rows) != 1:
             states[code] = "ambiguous" if rows else "not_listed"
             continue
-        states[code] = _state(rows[0], matches.get(code, []), vin, other_ids)
+        contacts = matches.get(code, [])
+        # Showing a receiver flag does not authorize a change. Some GM
+        # records omit scope or a contact ID even when delivery is enabled.
+        if len(contacts) == 1 and contacts[0][1] is not None and rows[0].get("vin") in (None, "", vin):
+            flags[code] = contacts[0][1]
+        scope = _scope(rows[0], vin)
+        if scope:
+            scopes[code] = scope
+        states[code] = _state(rows[0], contacts, scope, other_ids)
         if states[code] in ("enabled", "disabled"):
             ids[code] = matches[code][0][0]
-    charging = matches.get("CHARGING", [])
-    return Preferences(bool(matches), charging[0][1] if len(charging) == 1 else None,
-                       states, ids, others, (profile, device, vin))
+    return Preferences(
+        bool(matches), flags.get("CHARGING"), states, ids, others, (profile, device, vin),
+        scopes=scopes, contact_flags=flags,
+    )

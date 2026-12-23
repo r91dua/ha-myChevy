@@ -42,7 +42,7 @@ If you already have a configured vehicle, keep its existing entry and skip the s
 1. After installation, open **Settings → Devices & services → Add integration → Chevrolet On Demand**.
 2. Open the GM sign-in link in a desktop browser. Open the browser's Network panel and enable **Preserve log** before signing in. Complete the login and MFA on GM's site.
 3. Find the redirect beginning with `msauth.com.gm.mychevrolet://auth` in the request list or the final redirect's Location header. Copy the complete URL from this attempt into Home Assistant's **Authorization callback** field. The browser may say it cannot open the app. Keep the callback private, clear the clipboard and close the Network panel. Never share a network export.
-4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment-in-0520). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Polling interval** at `0` for on-demand reads.
+4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Polling interval** at `0` for on-demand reads.
 
 Change options under **Settings → Devices & services → Chevrolet On Demand → Configure**. Older entries may need push enabled manually. Disable the old standalone Chevrolet Push listener before using this integration.
 
@@ -92,20 +92,25 @@ With push enabled, the integration registers its own receiver in the background 
 - **Notification history** counts up to 50 notifications. Its `notifications` attribute lists the newest first, including receipt time, alert type, vehicle match and read outcome. It survives normal restarts and reauthentication. Only new deliveries are recorded.
 - Listen for `chevy_push_received` in **Developer Tools → Events**. Recognized labels include charging started, completed and interrupted. GM decides which messages are sent. Use these as hints and check the readings before acting.
 
-### Automatic notification enrollment in 0.5.20
+### Automatic notification enrollment
 
-**With push enabled, HA attempts enrollment automatically** on first setup and once for an existing receiver after the update. Disable push before updating to skip enrollment while it is off. No sign-in, payload capture or polling interval change is needed for an existing connected installation. The integration reuses its saved receiver.
+**With push enabled, 0.5.21 checks GM notification settings automatically.** New installations run this once. Existing receivers with a successful 0.5.20 check get a one-time review of previously skipped categories and EV alert preferences. Disable push before installing to skip this while push is off. No new sign-in, polling interval or payload capture is required. Existing receivers keep their registration.
 
-HA asks GM for the selected vehicle's active preferences. It can turn on an alert only when the category is already enabled, GM lists a unique Home Assistant contact for this installation, and that contact is explicitly off. It sends only that contact's ID in a single-category patch and reads preferences back after each change. If GM shows a change to another destination or the result is uncertain, HA stops. This feature has been tested with simulated responses only. GM's behavior with multiple devices is unverified. Check that your phone still receives its usual alerts.
+HA checks 13 activity and service categories. For an active, enabled category it can turn on an explicitly disabled contact only if GM uniquely identifies this HA installation. The app uses the selected VIN for Vehicle preferences and omits it for Customer preferences. A Customer alert can cover multiple vehicles on the account. HA targets one contact and leaves the shared category switch alone. No contact is created for a missing category. Shared trip onboarding, geofence creation, offers, news, location privacy and scheduled plug-in reminders are excluded.
 
-Open **Diagnostic → GM notification preferences** to see the last enrollment attempt.
+Open **Diagnostic → GM notification preferences** on the vehicle.
 
-- Check `categories` for `TRIP_INSIGHT_INDIV` (individual trips), `TRIP_INSIGHT_MONTHLY`, `CHARGING`, `EV` and `LOCATION_ALERTS`. HA also checks for vehicle-specific safety, theft, camera, service, diagnostic, proactive and data usage alerts.
-- `enabled` means GM reported the HA contact on. The `confirmed` list shows only changes verified during this pass. `verified` means those changes were read back successfully. `no_changes` means there were no eligible updates.
-- `not_listed`, `no_ha_contact`, `category_disabled`, `category_unknown`, `scope_unverified` and `ambiguous` explain common skips. HA leaves customer-wide settings, marketing, offers, location privacy, geofences and scheduled reminders alone.
-- For `unverified`, `interrupted` or `other_contacts_changed`, check myChevrolet settings. HA does not retry a potentially applied change on restart. A failed initial lookup can be checked again at the next start.
+| Attribute | How to read it |
+| --- | --- |
+| `categories` | Check `TRIP_INSIGHT_INDIV` and `TRIP_INSIGHT_MONTHLY` separately. HA also checks charging, EV, location, emergency, theft, camera, diagnostic, maintenance, proactive and data usage categories. |
+| `scopes` and `ha_contact_enabled` | Verified scopes and GM's per-contact delivery flags. A true flag can be visible even when scope or permission to change it is unknown. |
+| `catalog` | When a type is missing from the active list, HA requests the broader list once for diagnosis. `all` means the lookup succeeded. `active_only` or `unavailable` means only the initial listing is available. |
+| `ev_alerts` and `ev_status` | For an EV with charging delivery on, GM One has separate device settings for charging started, completed, interrupted, discharging, Plug and Charge failure, public charging, general alerts and information. `not_checked` or `unavailable` leaves the individual settings unconfirmed. |
+| `confirmed` and `ev_confirmed` | Changes verified by a fresh read during this pass. Existing enabled contacts do not appear in these lists. |
 
-This sensor is a snapshot. An enabled preference does not guarantee a delivery, an ignition event or continuous telemetry. After a trip, check **Notification history** for a new Firebase entry. Trip and location notifications may contain sensitive information, especially if payload capture is on.
+**Verified** means HA confirmed the changes it made. Check individual rows for coverage. `inactive` and `outside_active_list` are skipped. `not_listed` means GM omitted the type from the available results. `no_ha_contact`, `category_disabled`, `category_unknown`, `scope_unverified` and `ambiguous` explain other skips. HA stops after an uncertain write or unexpected readback and does not replay it after restart. Check myChevrolet settings if you see `unverified`, `interrupted` or `other_contacts_changed`.
+
+On one Equinox EV, 0.5.20 verified a diagnostic alert change. Monthly trips were enabled and individual trips were absent from the active list. The new 0.5.21 paths have simulated coverage only. Check that your phone still receives its usual alerts. GM decides what to send. After a trip, look in **Notification history** for a new Firebase entry. A saved preference cannot establish delivery, ignition events or continuous telemetry. Trip and location messages can be sensitive, especially with payload capture on.
 
 ### Inspect a notification payload
 

@@ -125,6 +125,8 @@ class EVSession:
     source: str = "body"
     expiry_format: str | None = None
     rotated: bool = False
+    # Only used in this session for the selected device's EV alert preferences.
+    person_id: str | None = None
 
     def diagnostics(self) -> dict[str, str | bool]:
         """Only fixed labels and a flag may outlive session invalidation."""
@@ -165,10 +167,21 @@ class EVSession:
         info = item.get("getLoginInfoResponse")
         related = info.get("relatedVehicles") if isinstance(info, dict) else None
         architecture = _architecture(related, vin, vehicle_id)
+        person = info.get("personId") if isinstance(info, dict) else None
+        if type(person) is int and 0 < person < 2**63:
+            person = str(person)
+        if not isinstance(person, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", person):
+            person = None
+        if person:
+            try:
+                _check_section(info, vin)
+            except CloudError:
+                # An unavailable notification identity must not disable EV telemetry.
+                person = None
         expires, expiry_format = _deadline(token, from_header=header is not None)
         return cls(
             token, vehicle_id, expires, sid, architecture,
-            source="header" if header is not None else "body",
+            source="header" if header is not None else "body", person_id=person,
             expiry_format=expiry_format,
             rotated=header is not None and isinstance(body_token, str) and bool(body_token) and header != body_token,
         )

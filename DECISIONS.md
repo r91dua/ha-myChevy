@@ -97,3 +97,13 @@ The myChevrolet 8.24.0 notification editor supports a single-type POST with a co
 Match the device UUID and Home Assistant label on one app contact. Reject duplicate or shared identifiers and changes in the signed-in profile. After each write, compare the next directory with the expected single change. Stop on missing confirmation, a changed destination, a stale plan or a GM cooldown. Do not attempt to restore another device's settings. The undisclosed behavior of GM's backend still needs live verification.
 
 Start enrollment alongside the listener for new receivers and upgrades. Store a marker in the identity-bound push record before sending a change. An interrupted write is ambiguous, so do not replay it on subsequent setup or reauthentication. Keep push delivery independent of the outcome, payload capture and polling. Adding new categories requires a review of scope, consent and upgrade behavior.
+
+## Match device-specific notification editors in 0.5.21
+
+The 0.5.20 test returned a verified diagnostic alert change, a monthly trip flag and no active individual trip entry. Several categories had unverified scope. The 8.24.0 app reads the active list by VIN and filters app contacts by device address. It includes the VIN for Vehicle rows and omits it for Customer rows. Allow the latter only with explicit Customer scope, no conflicting VIN, an already enabled category and a unique HA contact. Always distinguish the contact's reported flag from eligibility to edit it.
+
+Trip Insights has its own toggle. With a device contact it uses a one-item PUT with the selected VIN, category code and one destination. The no-contact fallback changes the shared preference. Its separate onboarding operation defaults monthly on and individual off. Never send either broad operation. Use the client's ALL status filter as a supplemental read-only check for missing categories. The normal app screen requests ACTIVE. Keep discovery data out of registration decisions and writes.
+
+The GM One EV notification screen uses the session person and vehicle IDs and filters push contacts by installation ID. Require the returned contact number to match HA before setting one alert. Preserve news and the scheduled reminder. Check each readback before continuing. Preserve cooldowns, bound outcomes to known labels and avoid persisting session identity. These new paths have offline coverage only.
+
+Upgrade a successful 0.5.20 record once. Revisit previously unlisted, unscoped or missing-contact categories and check separate EV alerts. Preserve previously enrolled choices, avoid retrying ambiguous writes, and store the policy version before a write. Neither enrollment nor catalog discovery schedules recurring requests.

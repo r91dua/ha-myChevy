@@ -43,7 +43,7 @@ def parse(data):
 
 def receiver():
     return SimpleNamespace(store=SimpleNamespace(async_save=AsyncMock()), notify=Mock(),
-                           coordinator=SimpleNamespace(in_cooldown=False, record_retry=Mock()),
+                           coordinator=SimpleNamespace(in_cooldown=False, is_electric=False, record_retry=Mock()),
                            update_preferences=Mock())
 
 
@@ -101,18 +101,25 @@ async def test_app_request_and_independent_readback():
     enrollment = Enrollment(receiver())
     record = {}
     with patch.object(push_api, "request_json", AsyncMock(side_effect=[
-        directory(), {}, directory(TRIP), {}, directory(TRIP, "CHARGING")
+        directory(), {}, directory(TRIP), {}, directory(TRIP, "CHARGING"), directory(TRIP, "CHARGING")
     ])) as request:
         await enrollment.run(record, api, None)
         calls = request.await_args_list
-        assert [call.args[1] for call in calls] == ["GET", "POST", "GET", "POST", "GET"]
-        for call, code in zip(calls[1::2], (TRIP, "CHARGING"), strict=True):
-            assert call.args[2] == f"{push_api.BASE}/customers/profile/notificationTypes/{code}"
-            assert call.kwargs["json"] == {
-                "enabled": True, "vin": VIN, "PatchContactMechanisms": [
-                    {"ContactMechanismDetails": [{"id": 123, "receiveNotfn": True}]}
-                ],
-            }
+        assert [call.args[1] for call in calls] == ["GET", "PUT", "GET", "POST", "GET", "GET"]
+        url = f"{push_api.BASE}/customers/profile/notificationTypes"
+        contact = {
+            "enabled": True, "vin": VIN, "PatchContactMechanisms": [
+                {"ContactMechanismDetails": [{"id": 123, "receiveNotfn": True}]}
+            ],
+        }
+        assert calls[1].args[2] == url
+        assert calls[1].kwargs["json"] == [{"code": TRIP, **contact}]
+        assert calls[1].kwargs["headers"]["GCCX-Request-Context"] == "UserClaims bearer"
+        assert calls[3].args[2] == url + "/CHARGING"
+        assert calls[3].kwargs["json"] == contact
+        assert calls[0].kwargs["params"] == {"VIN": VIN, "status": "ACTIVE"}
+        assert calls[-1].kwargs["params"] == {"VIN": VIN, "status": "ALL"}
+        assert enrollment.catalog == "all"
         assert enrollment.status == "verified"
         assert enrollment.confirmed == [TRIP, "CHARGING"]
         assert enrollment.categories[TRIP] == "enabled"
@@ -189,3 +196,87 @@ async def test_read_only_and_safe_restore():
     assert "private" not in str(enrollment.summary())
     with pytest.raises(CloudError):
         parse({"NotificationTypes": [], "notificationTypes": []})
+
+
+@pytest.mark.parametrize("code", CATEGORIES)
+@pytest.mark.asyncio
+async def test_all_app_categories_prefer_an_exact_contact(code):
+    """The native editor and the trip toggles use different request shapes."""
+    data = directory()
+    row = data["NotificationTypes"][0]
+    row["code"] = code
+    data["NotificationTypes"] = [row]
+    api = push_api.Notifications(SimpleNamespace(auth=SimpleNamespace(session=object(), device_id=DEVICE)), VIN)
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    with patch.object(push_api, "request_json", AsyncMock()) as send:
+        await api.enable_contact(parse(data), code)
+        args, kwargs = send.await_args
+        if code in (TRIP, "TRIP_INSIGHT_MONTHLY"):
+            assert args[1] == "PUT"
+            [payload] = kwargs["json"]
+            assert payload["code"] == code
+        else:
+            assert args[1] == "POST" and args[2].endswith("/" + code)
+            payload = kwargs["json"]
+        assert payload["vin"] == VIN and payload["enabled"] is True
+        assert payload["PatchContactMechanisms"] == [{"ContactMechanismDetails": [{"id": 123, "receiveNotfn": True}]}]
+
+
+@pytest.mark.asyncio
+async def test_customer_alert_omits_vin_and_upgrade_preserves_opt_out():
+    from custom_components.chevy_on_demand.enrollment import needs_enrollment
+
+    data = directory()
+    row = data["NotificationTypes"][1]
+    row.pop("vin")
+    row["notificationTypeCategory"] = "Customer"
+    updated = deepcopy(data)
+    updated["NotificationTypes"][1]["ContactMechanisms"][0]["ContactMechanismDetails"][1]["receiveNotfn"] = True
+    catalog = deepcopy(updated)
+    catalog["NotificationTypes"].extend([
+        {"code": "LOCATION_ALERTS", "status": "INACTIVE"},
+        {"code": "THEFT", "status": "ACTIVE"},
+    ])
+    # User disabled a previously enabled trip alert between releases.
+    saved = {"status": "verified", "categories": {TRIP: "enabled", "CHARGING": "scope_unverified"}}
+    record = {"enrollment": saved}
+    assert needs_enrollment(record)
+    api = push_api.Notifications(SimpleNamespace(auth=SimpleNamespace(session=object(), device_id=DEVICE)), VIN)
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    enrollment = Enrollment(receiver())
+    with patch.object(push_api, "request_json", AsyncMock(side_effect=[data, {}, updated, catalog])) as send:
+        await enrollment.run(record, api, None)
+    assert enrollment.status == "verified" and enrollment.confirmed == ["CHARGING"]
+    assert [call.args[1] for call in send.await_args_list] == ["GET", "POST", "GET", "GET"]
+    assert send.await_args_list[1].kwargs["json"] == {
+        "enabled": True, "PatchContactMechanisms": [{"ContactMechanismDetails": [{"id": 123, "receiveNotfn": True}]}],
+    }
+    assert enrollment.scopes["CHARGING"] == "Customer"
+    assert enrollment.contact_flags == {TRIP: False, "CHARGING": True}
+    assert enrollment.categories["LOCATION_ALERTS"] == "inactive"
+    assert enrollment.categories["THEFT"] == "outside_active_list"
+    assert not needs_enrollment(record)
+    restored = Enrollment(receiver())
+    restored.restore(record)
+    assert restored.summary() == enrollment.summary()
+    for state in ("unverified", "interrupted", "other_contacts_changed", "unknown"):
+        assert not needs_enrollment({"enrollment": {**saved, "status": state}})
+
+
+@pytest.mark.asyncio
+async def test_no_account_or_inactive_writes_even_with_an_id():
+    data = directory()
+    api = push_api.Notifications(SimpleNamespace(auth=SimpleNamespace(session=object(), device_id=DEVICE)), VIN)
+    api._session = AsyncMock(return_value=("bearer", "profile", "unused", {}))
+    row = data["NotificationTypes"][1]
+    row["notificationTypeCategory"] = "Customer"
+    assert parse(data).states["CHARGING"] == "scope_unverified"
+    row.pop("vin")
+    row["enabled"] = False
+    assert parse(data).states["CHARGING"] == "category_disabled"
+    row["enabled"] = True
+    with patch.object(push_api, "request_json", AsyncMock(return_value=data)) as request:
+        diagnostic = await api.lookup(include_inactive=True)
+        with pytest.raises(CloudError):
+            await api.enable_contact(diagnostic, "CHARGING")
+        assert request.await_count == 1 and request.await_args.args[1] == "GET"

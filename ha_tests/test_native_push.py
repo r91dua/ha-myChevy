@@ -1672,3 +1672,47 @@ async def test_enroll_once_with_independent_listener(hass, upgrade, interrupt):
         net.register.assert_awaited_once()
         net.reads.assert_awaited_once()
         await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_upgrade_verified_enrollment_without_renewing_receiver(hass):
+    """A 0.5.20 success gets one scope check. A later restart uses the new snapshot."""
+    with network() as net, patch.object(push.Notifications, "enable_contact", AsyncMock()) as post:
+        entry = await login(hass)
+        await asyncio.wait_for(net.clients.get(), 2)
+        storage = push.push_store(hass, entry)
+        stored = await storage.async_load()
+        stored["enrollment"] = {
+            "status": "verified",
+            "categories": {"EMER_ALERT": "scope_unverified", "TRIP_INSIGHT_INDIV": "not_listed"},
+            "confirmed": [],
+        }
+        await storage.async_save(stored)
+        before = push_api.Preferences(
+            True, None, {"EMER_ALERT": "disabled", "TRIP_INSIGHT_INDIV": "not_listed"},
+            {"EMER_ALERT": 456}, scopes={"EMER_ALERT": "Customer"}, contact_flags={"EMER_ALERT": False},
+        )
+        after = push_api.Preferences(
+            True, None, {"EMER_ALERT": "enabled", "TRIP_INSIGHT_INDIV": "not_listed"},
+            {"EMER_ALERT": 456}, scopes={"EMER_ALERT": "Customer"}, contact_flags={"EMER_ALERT": True},
+        )
+        catalog = push_api.Preferences(True, None, {"TRIP_INSIGHT_INDIV": "inactive"})
+        net.lookup.side_effect = [before, after, catalog]
+        sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_notification_preferences")
+        for _ in range(2):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await asyncio.wait_for(net.clients.get(), 2)
+            async with asyncio.timeout(2):
+                while not hass.states.is_state(sensor, "verified"):
+                    await asyncio.sleep(0.01)
+            attrs = hass.states.get(sensor).attributes
+            assert attrs["confirmed"] == ["EMER_ALERT"]
+            assert attrs["categories"]["TRIP_INSIGHT_INDIV"] == "inactive"
+            assert attrs["ha_contact_enabled"] == {"EMER_ALERT": True}
+            assert attrs["scopes"]["EMER_ALERT"] == "Customer"
+            assert attrs["catalog"] == "all"
+        assert net.lookup.await_count == 5
+        net.register.assert_awaited_once()
+        net.google.assert_awaited_once()
+        net.reads.assert_awaited_once()
+        post.assert_awaited_once_with(before, "EMER_ALERT")
+        await hass.config_entries.async_unload(entry.entry_id)
