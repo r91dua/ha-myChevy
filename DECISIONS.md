@@ -54,6 +54,12 @@ On the test Equinox, 0.5.15 reported a partial read with cached charging data an
 
 Use the same fixed session labels for reads, explicit refreshes and commands. Keep GM login responses, decoder exceptions and credentials out of diagnostics. Preserve validation, cached values and timestamps. A stored read can exercise session setup without issuing a charge command.
 
+## Normalize GM One session expiry in 0.5.17
+
+The test Equinox reported an unrecognized expiry format on 0.5.16. This pinpoints the local check on the JWT `exp` claim. The original representation is unknown. Test both seconds and milliseconds as numbers and plain decimal strings, including replacement headers. Expose only the format label on the command catalog, preserving the existing `jwt` and `fallback` labels.
+
+Use positive seconds below 10 billion and 13-digit milliseconds. Reject ambiguous magnitudes, non-finite values, booleans and malformed strings. Only a missing claim or opaque token uses the existing 30-minute fallback. Convert to seconds before applying the 30-second margin and scheduling expiry on the monotonic clock. Keep the next-operation renewal behavior and avoid replaying requests.
+
 ## Use the measurement clock
 
 Push and HTTP responses may arrive out of order. For direct EV push, require one unambiguous result with a vehicle ID, a plausible timestamp and valid state of charge. Ignore duplicate or stale measurements. Protect a newer GPS fix even if other fields are newer in the incoming record.

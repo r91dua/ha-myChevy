@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
+from secrets import token_bytes
 from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -17,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM
+import jwt
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
@@ -442,6 +444,51 @@ async def test_session_failure_on_read_and_limit_stops_before_write(
         assert request.await_count == 2
         assert coordinator.client.known_ev_id(TEST_VIN) is None
         assert "private fixture" not in repr(coordinator.data.as_cache())
+
+
+async def test_millisecond_string_session_refreshes_cached_charging_in_ha(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title=EQUINOX.name, minor_version=CONFIG_ENTRY_MINOR_VERSION,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model, "device_id": "fixture", "is_electric": True},
+    )
+    entry.add_to_hass(hass)
+    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+    expiry = str(int(time() + 600) * 1000)
+    token = jwt.encode({"exp": expiry}, token_bytes(32), algorithm="HS256")
+
+    async def respond(_session, method, url, _host, *, response_metadata, **kwargs):
+        if url.endswith("/initSession"):
+            response_metadata.ev_token = token
+            return {"results": [{"getVehicleChargingMetricsResponse": {"vehicleId": "fixture-car"}}]}
+        assert method == "GET" and url.endswith("/getVehicleChargingMetrics")
+        assert kwargs["headers"]["x-gm-token"] == token
+        return {"results": [{"vehicleId": "fixture-car", "soc": 74, "tcl": 80}]}
+
+    with (
+        patch("custom_components.chevy_on_demand.token_store", return_value=store),
+        patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture")),
+        patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport())),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", side_effect=respond) as request,
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        coordinator.client.auth.authorized_vins = [TEST_VIN]
+        coordinator.async_set_updated_data(Snapshot(
+            metrics=Metrics.from_record({"soc": 73}), fetched_at={"charging": DIAGNOSTIC_TIME},
+        ))
+        assert await coordinator.async_read_now() == "Completed"
+        assert request.await_count == 2
+        assert coordinator.data.metrics.battery == 74
+        assert "charging" not in coordinator.data.cached_sources
+        registry = er.async_get(hass)
+        catalog_id = registry.async_get_entity_id("sensor", DOMAIN, f"{TEST_VIN}_command_catalog")
+        attributes = hass.states.get(catalog_id).attributes
+        assert attributes["ev_session_expiry"] == "jwt"
+        assert attributes["ev_session_expiry_format"] == "milliseconds_string"
+        for data in (attributes, coordinator.data.as_cache()):
+            assert token not in repr(data) and expiry not in repr(data)
 
 
 async def test_polling_interval_changes_and_respects_gm_cooldown(hass: HomeAssistant) -> None:

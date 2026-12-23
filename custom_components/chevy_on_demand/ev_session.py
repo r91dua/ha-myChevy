@@ -74,7 +74,27 @@ def ev_params(vin: str, device_id: str, sid: str, pid: str) -> dict[str, str]:
     }
 
 
-def _deadline(token: str, *, from_header: bool = False) -> tuple[float, str]:
+def _expiry_seconds(value: object) -> tuple[float, str]:
+    """Normalize a GM One expiry and return a fixed label safe for HA history."""
+    suffix = ""
+    if isinstance(value, str):
+        # Accept plain decimal timestamps only. Never echo the claim in an error.
+        if not re.fullmatch(r"[0-9]{1,13}(?:\.[0-9]{1,9})?", value):
+            raise CloudError(stage="ev_session", reason="ev_invalid_expiry")
+        value = float(value)
+        suffix = "_string"
+
+    # Reject booleans and ambiguous lengths. Treating old millisecond values
+    # as seconds could keep an expired session cached for years.
+    if type(value) in (int, float):
+        if 0 < value < 10_000_000_000:
+            return float(value), "seconds" + suffix
+        if 1_000_000_000_000 <= value < 10_000_000_000_000:
+            return value / 1000, "milliseconds" + suffix
+    raise CloudError(stage="ev_session", reason="ev_invalid_expiry")
+
+
+def _deadline(token: str, *, from_header: bool = False) -> tuple[float, str | None]:
     """Use exp only for cache timing. GM authorizes the request, never a local claim."""
     if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,8192}", token) or "," in token:
         raise CloudError(stage="ev_session", reason="ev_invalid_header" if from_header else "ev_invalid_token")
@@ -84,15 +104,13 @@ def _deadline(token: str, *, from_header: bool = False) -> tuple[float, str]:
         except (jwt.PyJWTError, ValueError, TypeError, RecursionError, OverflowError):
             raise CloudError(stage="ev_session", reason="ev_invalid_jwt") from None
         if "exp" in claims:
-            exp = claims["exp"]
-            if type(exp) not in (int, float) or not 0 < exp < 253402300800:
-                raise CloudError(stage="ev_session", reason="ev_invalid_expiry")
+            exp, expiry_format = _expiry_seconds(claims["exp"])
             # Avoid starting a request with a token about to expire.
             remaining = exp - time() - 30
             if remaining <= 0:
                 raise CloudError(stage="ev_session", reason="ev_session_expired")
-            return monotonic() + remaining, "jwt"
-    return monotonic() + 1800, "fallback"
+            return monotonic() + remaining, expiry_format
+    return monotonic() + 1800, None
 
 
 @dataclass(frozen=True, repr=False)
@@ -105,23 +123,26 @@ class EVSession:
     sid: str
     architecture: str
     source: str = "body"
-    expiry_source: str = "fallback"
+    expiry_format: str | None = None
     rotated: bool = False
 
     def diagnostics(self) -> dict[str, str | bool]:
         """Only fixed labels and a flag may outlive session invalidation."""
-        return {
+        labels: dict[str, str | bool] = {
             "ev_session_source": self.source,
-            "ev_session_expiry": self.expiry_source,
+            "ev_session_expiry": "jwt" if self.expiry_format else "fallback",
             "ev_session_rotated": self.rotated,
         }
+        if self.expiry_format:
+            labels["ev_session_expiry_format"] = self.expiry_format
+        return labels
 
     def with_header(self, token: str) -> "EVSession":
         if token == self.token:
             # Echoing the same opaque token must not extend its lifetime.
             return replace(self, source="header")
-        expires, expiry_source = _deadline(token, from_header=True)
-        return replace(self, token=token, expires=expires, source="header", expiry_source=expiry_source, rotated=True)
+        expires, expiry_format = _deadline(token, from_header=True)
+        return replace(self, token=token, expires=expires, source="header", expiry_format=expiry_format, rotated=True)
 
     @classmethod
     def from_response(cls, response: dict, vin: str, sid: str, header: str | None = None) -> "EVSession":
@@ -144,11 +165,11 @@ class EVSession:
         info = item.get("getLoginInfoResponse")
         related = info.get("relatedVehicles") if isinstance(info, dict) else None
         architecture = _architecture(related, vin, vehicle_id)
-        expires, expiry_source = _deadline(token, from_header=header is not None)
+        expires, expiry_format = _deadline(token, from_header=header is not None)
         return cls(
             token, vehicle_id, expires, sid, architecture,
             source="header" if header is not None else "body",
-            expiry_source=expiry_source,
+            expiry_format=expiry_format,
             rotated=header is not None and isinstance(body_token, str) and bool(body_token) and header != body_token,
         )
 

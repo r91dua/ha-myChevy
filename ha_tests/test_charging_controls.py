@@ -319,28 +319,62 @@ async def test_invalid_session_reports_only_fixed_labels(problem, expected):
     assert error_detail(err.value) == expected
 
 
-async def test_expiry_reopens_session_only_on_the_next_requested_operation():
+@pytest.mark.parametrize(("exp", "label"), [
+    (1_800_000_200, "seconds"),
+    ("1800000200", "seconds_string"),
+    (1_800_000_200_000, "milliseconds"),
+    ("1800000200000", "milliseconds_string"),
+])
+async def test_expiry_reopens_session_only_on_the_next_requested_operation(exp, label):
     login = ev_login([])
-    login["results"][0]["loginResponse"]["token"] = session_token(2000)
+    login["results"][0]["loginResponse"]["token"] = session_token(exp)
     readings = {"results": [{"vehicleId": "test-car", "tcl": 80}]}
     request = AsyncMock(side_effect=[login, readings, readings, ev_login([]), readings])
     vehicle = client()
     with (
         patch("custom_components.chevy_on_demand.vehicle.request_json", request),
-        patch("custom_components.chevy_on_demand.ev_session.time", return_value=1800),
+        patch("custom_components.chevy_on_demand.ev_session.time", return_value=1_800_000_000),
         patch("custom_components.chevy_on_demand.ev_session.monotonic", return_value=100),
         patch("custom_components.chevy_on_demand.vehicle.monotonic", side_effect=[269, 270]),
     ):
         await vehicle.metrics(VIN)
-        assert vehicle.ev_diagnostics(VIN)["ev_session_expiry"] == "jwt"
+        assert vehicle.ev_diagnostics(VIN) == {
+            "ev_session_source": "body", "ev_session_rotated": False,
+            "ev_session_expiry": "jwt", "ev_session_expiry_format": label,
+        }
         await vehicle.metrics(VIN)
         assert request.await_count == 3
         await vehicle.metrics(VIN)
         assert vehicle.ev_diagnostics(VIN)["ev_session_expiry"] == "fallback"
+        assert "ev_session_expiry_format" not in vehicle.ev_diagnostics(VIN)
     assert [c.args[1] for c in request.await_args_list] == ["POST", "GET", "GET", "POST", "GET"]
 
 
-@pytest.mark.parametrize("exp", [0, 1, 2000, 2029, True, "expired", None])
+async def test_header_rotation_recomputes_deadline_and_format_without_exposing_claims():
+    initial = session_token("1800000200500")
+    renewed = session_token("1800000400.25")
+    with (
+        patch("custom_components.chevy_on_demand.ev_session.time", return_value=1_800_000_000),
+        patch("custom_components.chevy_on_demand.ev_session.monotonic", return_value=100),
+    ):
+        session = EVSession.from_response(ev_login([]), VIN, "test-sid", initial)
+        assert session.expires == 270.5
+        assert session.diagnostics()["ev_session_expiry_format"] == "milliseconds_string"
+        rotated = session.with_header(renewed)
+        assert rotated.expires == 470.25
+        assert rotated.diagnostics() == {
+            "ev_session_source": "header", "ev_session_rotated": True,
+            "ev_session_expiry": "jwt", "ev_session_expiry_format": "seconds_string",
+        }
+        assert "ev_session_expiry_format" not in rotated.with_header("opaque").diagnostics()
+
+
+@pytest.mark.parametrize("exp", [
+    0, 1, True, False, "expired", None, "", [], {}, -1, "1e12", "9" * 100, "NaN",
+    float("nan"), float("inf"), 10**11, 10**15, "1800000200000000",
+    1_799_999_999_000, "1799999999000", 1_800_000_000, "1800000029",
+    1_800_000_030, "1800000030000",
+])
 async def test_invalid_or_expiring_session_stops_before_write(exp):
     login = ev_login([])
     login["results"][0]["loginResponse"]["token"] = session_token(exp)
@@ -348,10 +382,12 @@ async def test_invalid_or_expiring_session_stops_before_write(exp):
     request = AsyncMock(side_effect=[catalog("evTargetChargeLevelUpdate", TARGET_PATH), login])
     with (
         patch("custom_components.chevy_on_demand.vehicle.request_json", request),
-        patch("custom_components.chevy_on_demand.ev_session.time", return_value=2000),
-        pytest.raises(CloudError),
+        patch("custom_components.chevy_on_demand.ev_session.time", return_value=1_800_000_000),
+        pytest.raises(CloudError) as error,
     ):
         await vehicle.send(VIN, Command.SET_LIMIT, 90)
+    assert error.value.stage == "ev_session"
+    assert error.value.reason in {"ev_invalid_expiry", "ev_session_expired"}
     assert request.await_count == 2
     assert VIN not in vehicle._ev_sessions
 

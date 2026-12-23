@@ -15,7 +15,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
 | Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
-| Charge limit and Charge now | Earlier charge-limit attempts returned HTTP 403. On 0.5.15, EV session setup failed before submission. The new 0.5.16 diagnostics and Charge now have only been tested with simulated responses. |
+| Charge limit and Charge now | Earlier charge-limit attempts returned HTTP 403. On 0.5.16 the test Equinox reported an unrecognized EV session expiry format before submission. The 0.5.17 parser and Charge now have only been tested with simulated responses. |
 | Doors and windows | Lock and unlock are commands. This integration has no verified sensor for current door lock or window position. A completed command does not establish the current state. |
 | Other vehicles and accounts | Untested. A different model, region, subscription or account may behave differently. |
 
@@ -169,13 +169,14 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 | `ev_default_chrg` | `enabled`, `disabled` or `unknown` for the selected vehicle. An explicit denial blocks a target change. Missing data leaves the normal GM One eligibility checks in place. |
 | `ev_session_source` | `header` when GM supplied a session header, `body` for a login-body token, or `invalid_header` if HA discarded an unusable update. |
 | `ev_session_expiry` | `jwt` uses the token's expiry with a 30-second margin. `fallback` uses 30 minutes when no expiry is available. |
+| `ev_session_expiry_format` | On a recognized JWT expiry, shows `seconds`, `milliseconds`, `seconds_string` or `milliseconds_string`. The label describes the last accepted expiry without exposing the token or its timestamp. |
 | `ev_session_rotated` | True if the session header differed from the login body or a later response changed the token during this session. |
 
 Session fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
 
 If **Read vehicle data status** is **Partial**, check its `detail` attribute and **Vehicle data status** → `cached_sources`. If charging is cached, the displayed target and battery level may be old. A connected push receiver does not confirm that the EV session opened.
 
-Version 0.5.16 distinguishes connection failures from EV session validation errors that appeared as **GM response unavailable** in 0.5.15. If opening the EV session fails, HA stops before sending the target. Use a single **Read vehicle data** to diagnose session setup and wait for fresh charging data before testing a target change.
+Version 0.5.17 accepts EV session expiry times in Unix seconds or milliseconds, including decimal strings. If opening the EV session fails, HA stops before sending the target. Use a single **Read vehicle data** to diagnose session setup and wait for fresh charging data before testing a target change.
 
 After a successful read, try a single supported target change and check **Last remote command**. If GM denies the request, stop. A 403 alone gives no further reason. Share only the diagnostic labels above and the error code. Keep full payloads, identifiers and tokens private.
 
