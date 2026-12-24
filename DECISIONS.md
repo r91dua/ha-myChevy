@@ -14,7 +14,7 @@ A successful lock request describes what GM reported about a command. Current lo
 
 The integration avoids redundant requests and vehicle wakeups. A connected receiver suppresses command status checks, even if an individual push is missed. While disconnected or disabled, a pending control with a trusted status link can issue a GET every six seconds until its original 90-second deadline. Reconnecting pauses checks. Disconnecting again uses the time remaining. A timeout means completion is unknown. Never repeat the control request.
 
-EV refresh has no status link. The `moreInfo` flag alone triggers no lookup. A zero scheduled interval disables timed reads. The optional stored read after a matching charging hint has a separate switch and one-minute limit.
+EV refresh has no status link. The `moreInfo` flag alone triggers no lookup. A zero full-read interval disables scheduled full reads. The optional stored read after a matching charging hint has a separate switch and one-minute limit.
 
 ## Charging controls in 0.5.12
 
@@ -157,3 +157,9 @@ Keep the existing requests. Require the selected vehicle, a usable lifetime, an 
 The test Equinox delivered an EV response and a lock subscription response. Android 8.24.0 also recognizes routes and codes for other messages. A route can identify a screen without identifying a particular event. A preference name alone cannot prove a subscription or delivery.
 
 Keep the five explicit Firebase labels separate from classification and command validation. Use fixed names on receipt and restore, mark unfamiliar values as `unknown` and omit missing fields. Prefer the data envelope and never search message text or nested results for these labels. Preserve existing history without replay or backfill. Do not change enrollment, the automation event, polling or HTTP history to add diagnostic labels.
+
+## 0.5.29 — Keep Digital Twin independent of commands and full reads
+
+One opt-in cached GraphQL request can supply eight existing entities. Keep authentication on the authorized mobile session. Never request a live probe, fall back to vehicle commands, use the readings as a command acknowledgement, or enroll a new notification category for polling. Keep the minimal selection, per-field clocks, GPS fix time and trip-end time. Prefer an equally recent direct measurement. Never use a single response timestamp for all fields.
+
+Choose exactly one timer from ignition on, active charging, then parked. Keep 2, 5 and 15 minutes configurable. A fresh comprehensive push can defer a read. Share cooldowns, respect Retry-After, back off transient failures and suspend denied access. Keep the existing full interval, alert-triggered reads and status checks independent. Test mode transitions, simultaneous push, malformed or partial responses, restart and timer cancellation before changing this behavior.

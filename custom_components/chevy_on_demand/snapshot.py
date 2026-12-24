@@ -5,7 +5,8 @@ from typing import Any
 
 from homeassistant.util import dt as dt_util
 
-from .ev_metrics import Metrics
+from .digital_twin import EV_KEYS, HEALTH_KEYS, Reading, restore_readings, timestamp
+from .ev_metrics import Metrics, reported_time
 from .http import CloudError
 from .telemetry import (
     FIELD_NAME,
@@ -30,6 +31,60 @@ class Snapshot:
     cached_sources: set[str] = field(default_factory=set)
     ev_source: str | None = None
     polled_health: dict[str, str] = field(default_factory=dict)
+    twin: dict[str, Reading] = field(default_factory=dict)
+    ev_times: dict[str, float] = field(default_factory=dict)
+
+    def note_partial_ev(self, fields: dict, received: str) -> None:
+        """A battery-only push must not advance the ignition or range clock."""
+        if self.metrics:
+            previous = reported_time(self.metrics.extra) or timestamp(self.fetched_at.get("charging"))
+            if previous:
+                for key in EV_KEYS:
+                    if getattr(self.metrics, key) is not None:
+                        self.ev_times.setdefault(key, previous)
+        stamp = reported_time(fields) or timestamp(received)
+        if stamp:
+            for key, name in EV_KEYS.items():
+                if name in fields:
+                    self.ev_times[key] = stamp
+
+    def _base_time(self, key: str) -> float:
+        """Compare each cached sample with the same measurement from other sources."""
+        latest = 0.0
+        if self.metrics:
+            extra = self.metrics.extra
+            fallback = reported_time(extra) or timestamp(self.fetched_at.get("charging")) or 0
+            if key == "location" and self.metrics.location:
+                return timestamp(extra.get("gpsutc")) or fallback
+            if key in EV_KEYS and getattr(self.metrics, key) is not None:
+                latest = self.ev_times.get(key, fallback)
+        if key in HEALTH_KEYS and key in self.health.readings:
+            clocks = [
+                timestamp(row.get("cts")) or 0 for label, row in self.health.fields.items()
+                if label.rsplit("/", 1)[-1].upper().replace(" ", "_") == HEALTH_KEYS[key]
+            ]
+            fetched = self.polled_health.get(key, self.fetched_at.get("health"))
+            latest = max(latest, max(clocks, default=0) or timestamp(fetched) or 0)
+        return latest
+
+    def merge_twin(self, readings: dict[str, Reading]) -> list[str]:
+        """Keep only winning samples. Prefer the direct source on equal clocks."""
+        updated = []
+        odometer = max(self.health.readings.get("odometer", 0), (self.metrics.odometer or 0) if self.metrics else 0)
+        for key in self.twin.keys() | readings.keys():
+            base_time = self._base_time(key)
+            previous = self.twin.get(key)
+            if previous and (previous.reported <= base_time or (key == "odometer" and previous.value < odometer)):
+                del self.twin[key]
+            if (new := readings.get(key)) is None or new.reported <= base_time:
+                continue
+            if previous and new.reported <= previous.reported:
+                continue
+            if key == "odometer" and new.value < max(odometer, previous.value if previous else 0):
+                continue
+            self.twin[key] = new
+            updated.append(key)
+        return sorted(updated)
 
     def freshness(self, source: str) -> dict[str, Scalar]:
         if source not in self.fetched_at:
@@ -41,6 +96,10 @@ class Snapshot:
 
     def as_cache(self) -> dict[str, Any]:
         data: dict[str, Any] = {"fetched_at": self.fetched_at}
+        if self.twin:
+            data["digital_twin"] = {key: asdict(row) for key, row in self.twin.items()}
+        if self.ev_times:
+            data["ev_times"] = self.ev_times
         if self.metrics is not None:
             record = dict(self.metrics.extra)
             if self.metrics.location is not None:
@@ -117,7 +176,15 @@ class Snapshot:
                 continue
             snapshot.fetched_at[source] = timestamp.isoformat()
         snapshot.cached_sources = set(snapshot.fetched_at)
-        return snapshot if snapshot.cached_sources else None
+        if include_ev:
+            now = dt_util.utcnow().timestamp()
+            if isinstance(times := data.get("ev_times"), dict):
+                snapshot.ev_times = {
+                    key: stamp for key, raw in times.items() if key in EV_KEYS
+                    and (stamp := number(raw)) is not None and 946684800 <= stamp <= now + 300
+                }
+            snapshot.merge_twin(restore_readings(data.get("digital_twin"), now))
+        return snapshot if snapshot.cached_sources or snapshot.twin else None
 
 
 def _cached_diagnostics(records: dict[str, Any]) -> dict[str, dict[str, Scalar]]:

@@ -185,6 +185,7 @@ def merge_status(
         return outcome
     received = now.isoformat()
     if fields:
+        snapshot.note_partial_ev(fields, received)
         snapshot.metrics = merge_ev_record(snapshot.metrics, fields)
         snapshot.ev_source = source
         snapshot.fetched_at["charging"] = received
@@ -196,5 +197,6 @@ def merge_status(
             snapshot.health.groups.setdefault(name, {}).update(values)
         snapshot.polled_health.update(dict.fromkeys(health.readings, received))
         snapshot.fetched_at.setdefault("health", received)
+    snapshot.merge_twin({})
     snapshot.completed_reads = max(snapshot.completed_reads, 1)
     return "applied"

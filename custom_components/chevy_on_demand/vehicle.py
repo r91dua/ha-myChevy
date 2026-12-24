@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
+from .digital_twin import QUERY
 from .ev_metrics import Metrics
 from .ev_session import APP_VERSION, EVSession, correlation_id, ev_params
 from .gm_auth import GMAuth
@@ -507,6 +508,15 @@ class VehicleClient:
         if response.get("vin") != vin:
             raise CloudError(reason="unexpected_vehicle")
         return command_support(response)
+
+    async def digital_twin(self, vin: str) -> dict:
+        """One cached query. No vehicle command, fallback reads or automatic retries."""
+        token = await self._vehicle_token(vin)
+        return await request_json(
+            self.auth.session, "POST", f"https://{GM_HOST}/veh/datadelivery/digitaltwin/gql/v1/graphql",
+            GM_HOST, headers=self._mobile_headers(token), stage="digital_twin",
+            json={"query": QUERY, "variables": {"vin": vin, "region": "NA"}},
+        )
 
     async def health(self, vin: str) -> VehicleHealth:
         response = await self._get_vehicle_data(vin, f"{HEALTH_URL}/{vin}")

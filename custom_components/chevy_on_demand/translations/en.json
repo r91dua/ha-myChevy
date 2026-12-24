@@ -24,7 +24,11 @@
           "push_enabled": "Enable GM push notifications",
           "read_on_charge": "Read vehicle data after charging alerts",
           "save_notification_payloads": "Save notification payloads",
-          "poll_interval_minutes": "Polling interval (0 for on demand)",
+          "poll_interval_minutes": "Full vehicle data interval (0 for on demand)",
+          "digital_twin_enabled": "Enable Digital Twin polling for EVs",
+          "digital_twin_parked_minutes": "Digital Twin parked interval",
+          "digital_twin_driving_minutes": "Digital Twin driving interval (ignition on)",
+          "digital_twin_charging_minutes": "Digital Twin charging interval",
           "distance_unit": "Distance (range and odometer)",
           "pressure_unit": "Tire pressure",
           "temperature_unit": "Temperature",
@@ -34,7 +38,8 @@
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
           "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
           "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
-          "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
+          "poll_interval_minutes": "Use 0 for on demand or 1440 for daily reads. This schedule is separate from Digital Twin.",
+          "digital_twin_enabled": "Read cached measurements and location in one query per cycle. Frequent reads can lead to GM rate limits or account restrictions. Intervals below apply only when enabled."
         }
       }
     },
@@ -42,7 +47,7 @@
       "invalid_callback": "GM rejected sign-in, or the callback expired or belongs to another attempt. Check the current sign-in link.",
       "cannot_connect": "GM did not return a usable response.",
       "cannot_save": "Home Assistant could not save the local GM session.",
-      "invalid_poll_interval": "Enter a whole number of minutes, or 0 for on demand.",
+      "invalid_poll_interval": "Enter whole minutes within the allowed range.",
       "invalid_vehicle": "Select a vehicle from this account."
     },
     "abort": {
@@ -64,7 +69,11 @@
           "push_enabled": "Enable GM push notifications",
           "read_on_charge": "Read vehicle data after charging alerts",
           "save_notification_payloads": "Save notification payloads",
-          "poll_interval_minutes": "Polling interval (0 for on demand)",
+          "poll_interval_minutes": "Full vehicle data interval (0 for on demand)",
+          "digital_twin_enabled": "Enable Digital Twin polling for EVs",
+          "digital_twin_parked_minutes": "Digital Twin parked interval",
+          "digital_twin_driving_minutes": "Digital Twin driving interval (ignition on)",
+          "digital_twin_charging_minutes": "Digital Twin charging interval",
           "distance_unit": "Distance (range and odometer)",
           "pressure_unit": "Tire pressure",
           "temperature_unit": "Temperature",
@@ -74,12 +83,13 @@
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
           "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
           "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
-          "poll_interval_minutes": "Leave at 0 to disable scheduled reads. Frequent polling can cause GM to rate-limit or temporarily block your account."
+          "poll_interval_minutes": "Use 0 for on demand or 1440 for daily reads. This schedule is separate from Digital Twin.",
+          "digital_twin_enabled": "Read cached measurements and location in one query per cycle. Frequent reads can lead to GM rate limits or account restrictions. Intervals below apply only when enabled."
         }
       }
     },
     "error": {
-      "invalid_poll_interval": "Enter a whole number of minutes, or 0 for on demand."
+      "invalid_poll_interval": "Enter whole minutes within the allowed range."
     }
   }
 }

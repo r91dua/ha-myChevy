@@ -27,6 +27,7 @@ from .push import PushManager
 from .snapshot import Snapshot
 from .status_poll import merge_status, status_sections
 from .storage import DOMAIN, snapshot_store
+from .twin_poll import TwinPoll
 from .vehicle import (
     CABIN_START_COMMAND,
     CABIN_TEMPERATURE_C,
@@ -76,6 +77,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         self._snapshot_store = snapshot_store(hass, entry.entry_id)
         self.push = PushManager(hass, entry, self)
         self._retry_at = 0.0
+        self.twin = TwinPoll(self)
         self.refresh_results: dict[str, RefreshResult] = {}
         self.commands = CommandManager(self)
         self._ev_query: str | None = None
@@ -87,6 +89,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
 
     async def async_apply_options(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         await self.push.configure()
+        await self.twin.configure()
         interval = self._interval(entry)
         if interval == self.update_interval:
             return
@@ -188,18 +191,28 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 return "duplicate"
             if check := self.commands.charge_check:
                 check.observe(fields)
-            await self._publish_ev(merge_ev_record(current, fields), received_at, pushed=True)
+            await self._publish_ev(merge_ev_record(current, fields), received_at, pushed=True, fields=fields)
             return "applied"
 
-    async def _publish_ev(self, metrics: Metrics, received_at: str, *, pushed: bool) -> None:
+    async def _publish_ev(self, metrics: Metrics, received_at: str, *, pushed: bool, fields=None) -> None:
         if not pushed and (check := self.commands.charge_check):
             check.observe(metrics.extra)
         snapshot = self.data or Snapshot()
+        if fields:
+            snapshot.note_partial_ev(fields, received_at)
+        else:
+            snapshot.ev_times.clear()
         snapshot.metrics = metrics
         snapshot.ev_source = "push" if pushed else None
         snapshot.fetched_at["charging"] = received_at
         snapshot.cached_sources.discard("charging")
         snapshot.errors.pop("charging", None)
+        snapshot.merge_twin({})
+        # Only a recent multi-field measurement can replace a scheduled sample.
+        stamp = reported_time(fields) if fields else None
+        fresh = bool(stamp and {"soc", "ravg", "ign", "cstate", "cplug"} <= fields.keys()
+                     and 0 <= dt_util.utcnow().timestamp() - stamp < 60)
+        self.twin.measurements_changed(fresh_push=fresh)
         snapshot.completed_reads = max(snapshot.completed_reads, 1)
         await self._snapshot_store.async_save(snapshot.as_cache())
         if pushed:
@@ -213,6 +226,17 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             self.async_update_listeners()
         else:
             self.async_set_updated_data(snapshot)
+
+    async def async_apply_twin(self, readings) -> list[str]:
+        """Push can land while the query is in flight. Merge against the latest snapshot."""
+        async with self._snapshot_lock:
+            snapshot = self.data or Snapshot()
+            updated = snapshot.merge_twin(readings)
+            if updated:
+                self.data = snapshot
+                await self._snapshot_store.async_save(snapshot.as_cache())
+            # The twin timer publishes once, without resetting the full refresh timer.
+            return updated
 
     async def _async_update_data(self) -> Snapshot:
         async with self.request_lock:
@@ -237,6 +261,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         snapshot = Snapshot()
         if previous := self.data:
             snapshot.metrics = previous.metrics
+            snapshot.ev_times = dict(previous.ev_times)
             snapshot.ev_source = previous.ev_source
             snapshot.health = previous.health
             snapshot.polled_health = dict(previous.polled_health)
@@ -267,6 +292,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                 and (metrics := await read("charging", self.client.metrics)) is not None
             ):
                 snapshot.metrics = metrics
+                snapshot.ev_times.clear()
                 snapshot.ev_source = None
             if health := await read("health", self.client.health):
                 snapshot.health = health
@@ -285,6 +311,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             if self._keep_newer_ev(snapshot.metrics):
                 latest = self.data
                 snapshot.metrics = latest.metrics
+                snapshot.ev_times = dict(latest.ev_times)
                 snapshot.ev_source = latest.ev_source
                 snapshot.fetched_at["charging"] = latest.fetched_at["charging"]
                 if "charging" in latest.cached_sources:
@@ -293,9 +320,16 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
                     snapshot.cached_sources.discard("charging")
             elif snapshot.metrics and "charging" not in snapshot.cached_sources and (check := self.commands.charge_check):
                 check.observe(snapshot.metrics.extra)
+            if self.data:
+                snapshot.twin = dict(self.data.twin)
+                snapshot.merge_twin({})
             if snapshot.fetched_at.keys() - snapshot.cached_sources:
                 await self._snapshot_store.async_save(snapshot.as_cache())
             return snapshot
+
+    @property
+    def cooldown_remaining(self) -> float:
+        return max(0.0, self._retry_at - monotonic())
 
     @property
     def in_cooldown(self) -> bool:

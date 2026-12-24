@@ -14,6 +14,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | GM One session expiry, header updates and vehicle architecture validation | `ev_session.py`, `VehicleClient._ev_session` and `VehicleClient._accept_ev_header` |
 | Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
+| Cached Digital Twin reads | `twin_poll.py` owns the per-entry timer, mode and backoff. `VehicleClient.digital_twin` submits the query in `digital_twin.py`. The parser returns only validated, dated entity values. |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
 | Comparing requested battery targets and active charging with fresh measurements | `charge_check.py`, shown on Last remote command by `sensor.py` |
 | GM notification contact matching, single-category transport and one-time enrollment | `notification_preferences.py`, `push_api.py` and `enrollment.py` |
@@ -51,3 +52,9 @@ Push and status updates share EV validation and merging in `ev_metrics.py`. The 
 Check the source, identity, units, range and timestamps first. Add shared validation in `telemetry.py` or `ev_metrics.py`, then map the relevant response shapes in `ev_push.py` or `status_poll.py`. Check cache restore in `snapshot.py` and the platform's unique ID and display units. A field visible in diagnostic history alone has no effect on a sensor.
 
 Use [the fixtures](ha_tests) to exercise the entity and reload path. `test_native_push.py` covers push and status races, `test_chevy_on_demand.py` covers setup, readings and controls, `test_push_client.py` covers decoding and `test_privacy.py` covers sensitive data handling.
+
+## Independent Digital Twin clocks
+
+The timer shares the coordinator's outbound request lock and cooldown. While HTTP is in flight, Firebase can still publish. Under the snapshot lock, `Snapshot.merge_twin` compares each sample with the current EV, GPS and diagnostic clocks. A partial EV reply advances only the supplied fields in `ev_times`. A newer direct reading removes its corresponding twin value. The tracker and sensors display the winning samples. EV details and vehicle diagnostics keep their source-specific data.
+
+The timer calls `async_update_listeners` without rescheduling full reads. It is stopped on disable and unload. The private snapshot accepts older files without the new optional keys. Test scheduler, parser, cache and UI behavior with `ha_tests/test_digital_twin.py`.

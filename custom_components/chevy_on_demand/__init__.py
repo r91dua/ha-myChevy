@@ -128,12 +128,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> boo
     if first:
         await coordinator.async_refresh()
     await coordinator.push.configure(verify=verify)
+    await coordinator.twin.configure()
+    entry.async_on_unload(coordinator.async_add_listener(coordinator.twin.measurements_changed))
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
+    await entry.runtime_data.twin.stop()
     entry.runtime_data.commands.cancel()
     await entry.runtime_data.push.configure(stop=True)
     await entry.runtime_data.push.history.async_close()

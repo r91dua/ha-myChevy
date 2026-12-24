@@ -29,12 +29,24 @@ from .http import AuthError, CloudError
 from .payload import CONF_SAVE_PAYLOADS
 from .push import CONF_PUSH, CONF_READ, VERIFY_PUSH
 from .storage import account_key, token_store
+from .twin_poll import CONF_TWIN, INTERVALS
 from .units import AUTOMATIC, UNIT_PREFERENCES, async_apply_unit_options
 from .vehicle import Vehicle, VehicleClient
 
 CALLBACK_FORM = vol.Schema({
     vol.Required("redirect"): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
 })
+
+
+def _validate_intervals(options: dict) -> dict:
+    errors = {}
+    for key in (CONF_POLL_INTERVAL, *(key for key, _ in INTERVALS.values())):
+        if key in options:
+            if not options[key].is_integer():
+                errors[key] = "invalid_poll_interval"
+            else:
+                options[key] = int(options[key])
+    return errors
 
 
 def settings_fields(options: Mapping[str, Any], *, new=False) -> dict:
@@ -47,6 +59,13 @@ def settings_fields(options: Mapping[str, Any], *, new=False) -> dict:
                 min=0, max=timedelta.max.days * 1440, mode=NumberSelectorMode.BOX, unit_of_measurement="min",
             ),
         ),
+        vol.Required(CONF_TWIN, default=options.get(CONF_TWIN, False)): bool,
+        **{
+            vol.Required(key, default=options.get(key, default)): NumberSelector(
+                NumberSelectorConfig(min=1, max=1440, mode=NumberSelectorMode.BOX, unit_of_measurement="min"),
+            )
+            for key, default in INTERVALS.values()
+        },
         **{
             vol.Required(key, default=options.get(key, AUTOMATIC)): SelectSelector(SelectSelectorConfig(
                 options=[SelectOptionDict(value=AUTOMATIC, label="Automatic")]
@@ -184,9 +203,10 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             vehicle = self._vehicles.get(user_input["vin"])
-            if not user_input[CONF_POLL_INTERVAL].is_integer():
-                errors[CONF_POLL_INTERVAL] = "invalid_poll_interval"
-            elif vehicle is not None:
+            errors = _validate_intervals(user_input)
+            if vehicle is None:
+                errors["base"] = "invalid_vehicle"
+            elif not errors:
                 try:
                     await self._save()
                 except OSError:
@@ -194,7 +214,6 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     assert self._client is not None
                     options = {key: value for key, value in user_input.items() if key != "vin"}
-                    options[CONF_POLL_INTERVAL] = int(user_input[CONF_POLL_INTERVAL])
                     return self.async_create_entry(
                         title=vehicle.name,
                         data={
@@ -207,8 +226,6 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         },
                         options=options,
                     )
-            else:
-                errors["base"] = "invalid_vehicle"
         options = [
             SelectOptionDict(value=vehicle.vin, label=f"{vehicle.name} · {vehicle.vin[-6:]}")
             for vehicle in self._vehicles.values()
@@ -228,10 +245,8 @@ class ChevyOnDemandOptionsFlow(config_entries.OptionsFlow):
         options = {**self.config_entry.options, **(user_input or {})}
         errors = None
         if user_input is not None:
-            minutes = user_input[CONF_POLL_INTERVAL]
-            if minutes.is_integer():
-                options[CONF_POLL_INTERVAL] = int(minutes)
+            errors = _validate_intervals(options)
+            if not errors:
                 async_apply_unit_options(self.hass, self.config_entry, options)
                 return self.async_create_entry(title="", data=options)
-            errors = {CONF_POLL_INTERVAL: "invalid_poll_interval"}
         return self.async_show_form(step_id="init", data_schema=vol.Schema(settings_fields(options)), errors=errors)

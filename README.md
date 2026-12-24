@@ -13,6 +13,7 @@ The integration reads vehicle data from GM, can listen for push notifications an
 | Feature | Evidence and limitations |
 | --- | --- |
 | Battery level, estimated range and charging state | A manual read returned these values on the test Equinox EV. GM's stored data can be stale. |
+| Digital Twin | One combined lab query on the test Equinox EV returned seven usable readings. Voltage was unavailable while unplugged. Adaptive scheduling and handling overlapping replies were tested with simulated data. |
 | Direct push | The test Equinox EV received an EV refresh with telemetry and a successful door lock notification. Matching pending commands was tested offline with simulated replies. Unsolicited charging alerts and simultaneous delivery to a phone remain unverified. |
 | Other readings | Plug status, charge limit, ignition, tire pressure, odometer, location and diagnostics depend on the vehicle and the response from GM. |
 | Charge limit and Charge now | Earlier charge-limit attempts returned HTTP 403. On 0.5.16 the test Equinox reported an unrecognized EV session expiry format before submission. The 0.5.17 parser and Charge now have only been tested with simulated responses. |
@@ -42,7 +43,7 @@ If you already have a configured vehicle, keep its existing entry and skip the s
 1. After installation, open **Settings → Devices & services → Add integration → Chevrolet On Demand**.
 2. Open the GM sign-in link in a desktop browser. Open the browser's Network panel and enable **Preserve log** before signing in. Complete the login and MFA on GM's site.
 3. Find the redirect beginning with `msauth.com.gm.mychevrolet://auth` in the request list or the final redirect's Location header. Copy the complete URL from this attempt into Home Assistant's **Authorization callback** field. The browser may say it cannot open the app. Keep the callback private, clear the clipboard and close the Network panel. Never share a network export.
-4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Polling interval** at `0` for on-demand reads.
+4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Full vehicle data interval** at `0` for on-demand reads.
 
 Change options under **Settings → Devices & services → Chevrolet On Demand → Configure**. Older entries may need push enabled manually. Disable the old standalone Chevrolet Push listener before using this integration.
 
@@ -54,8 +55,26 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 
 - **First setup** reads the vehicle once. After a restart, HA restores the last saved readings. Check **Vehicle data status** and the time of the reading.
 - **Read vehicle data** fetches GM's stored readings, health and command eligibility. **Refresh EV telemetry** explicitly requests a newer EV snapshot from the vehicle. Health and eligibility keep their previous values until the next normal read.
-- **Polling interval** in whole minutes controls scheduled reads. Zero disables the schedule. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
+- **Full vehicle data interval** controls scheduled stored-data reads. Zero disables that schedule. Use 1440 minutes for a daily read. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
 - **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Turn this off if you want to avoid these reads. EV telemetry in a command response is handled separately.
+
+### Optional Digital Twin polling in 0.5.29
+
+Under **Settings → Devices & services → Chevrolet On Demand → Configure**, turn on **Enable Digital Twin polling for EVs** to try this feature. It defaults to off. Existing full read and push options stay unchanged.
+
+HA sends one combined GraphQL query for GM's cached data per poll. There are no follow-up field requests or vehicle refresh commands. Token renewal, full reads, push enrollment and charging alert reads can make separate requests. To minimize calls, leave full reads on demand or use 1440 minutes, and turn off **Read vehicle data after charging alerts** if you do not need those extra reads.
+
+| Latest reported state | Default interval |
+| --- | --- |
+| Ignition on, used as a proxy for driving | 2 minutes |
+| Charging with ignition off or unknown | 5 minutes |
+| Parked or unknown | 15 minutes |
+
+Only one interval runs at a time. Each accepts 1 to 1440 whole minutes. HA starts with a query shortly after enabling or restarting. A recent push with battery, range, ignition, charging and plug readings restarts the interval. A trip can begin and end between parked reads. GM can delay updates. There is no guaranteed safe request rate, and a second login may have different permissions or share service limits.
+
+Newer measurements can update **Battery**, **Estimated range**, **Ignition**, **Charging state**, **Charge plug**, **Charge voltage**, **Odometer** (last completed trip) and **Last reported location**. Missing values keep the previous reading. No new entities are added. Capture can stay off. Use **Read vehicle data** for other fields such as tire pressure and command eligibility.
+
+Inspect **Vehicle data status** for `digital_twin_status`, mode, interval, last attempt, next poll and the fields received and updated on the last attempt. A successful check can have zero changes. Individual readings show `source: digital_twin`, `reported_at`, `fetched_at` and `cached` when supplied by this query. Disabling polling stops future queries and keeps saved readings. HA skips busy slots and backs off after failures. If access is denied, the timer suspends until reload or disabling and re-enabling. Check account access before trying again.
 
 ### Check what GM advertises for your vehicle
 

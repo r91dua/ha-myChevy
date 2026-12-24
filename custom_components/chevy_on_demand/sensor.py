@@ -347,7 +347,13 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.entity_description.key in (MANUAL_REFRESH_STATUS, EV_REFRESH_STATUS) or super().available
+        key = self.entity_description.key
+        if key in (MANUAL_REFRESH_STATUS, EV_REFRESH_STATUS) or super().available:
+            return True
+        # A failed full read does not invalidate independently dated twin readings.
+        if key == "data_status" and self.coordinator.twin.intervals:
+            return True
+        return self.coordinator.data is not None and key in self.coordinator.data.twin
 
     @property
     def native_value(self) -> float | str | None:
@@ -359,7 +365,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             result = self.coordinator.refresh_results.get(key)
             return result.status if result is not None else "Not run"
         if snapshot is None:
-            return None
+            return "Unavailable" if key == "data_status" and self.coordinator.twin.intervals else None
         if key == "control_support":
             return self._eligible_count(snapshot.capability.controls)
         if key == "command_catalog":
@@ -370,10 +376,14 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             if snapshot.cached_sources and snapshot.cached_sources == snapshot.fetched_at.keys():
                 return "Cached"
             if not snapshot.completed_reads:
+                if snapshot.twin:
+                    return "Cached" if all(r.cached for r in snapshot.twin.values()) else "Partial"
                 return "Unavailable"
             return "Partial" if snapshot.errors or snapshot.cached_sources else "Updated"
         if key == "ev_details":
             return len(snapshot.metrics.extra) if snapshot.metrics else None
+        if reading := snapshot.twin.get(key):
+            return reading.value
         if (pushed := _event_reading(snapshot, key)) is not None:
             return pushed
         if key in snapshot.health.readings:
@@ -400,7 +410,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             ) if value is not None}
         snapshot = self.coordinator.data
         if snapshot is None:
-            return None
+            return self.coordinator.twin.diagnostics() if key == "data_status" else None
         if key == "command_result" and (check := self.coordinator.commands.charge_check):
             return check.attributes()
         if key == "control_support":
@@ -430,9 +440,12 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
         if key == "data_status":
             return {
                 **snapshot.errors,
+                **self.coordinator.twin.diagnostics(),
                 "fetched_at": snapshot.fetched_at,
                 "cached_sources": sorted(snapshot.cached_sources),
             }
+        if reading := snapshot.twin.get(key):
+            return reading.attributes()
         if _event_reading(snapshot, key) is not None:
             return snapshot.freshness("charging")
         if key in snapshot.polled_health:
