@@ -163,3 +163,11 @@ Keep the five explicit Firebase labels separate from classification and command 
 One opt-in cached GraphQL request can supply eight existing entities. Keep authentication on the authorized mobile session. Never request a live probe, fall back to vehicle commands, use the readings as a command acknowledgement, or enroll a new notification category for polling. Keep the minimal selection, per-field clocks, GPS fix time and trip-end time. Prefer an equally recent direct measurement. Never use a single response timestamp for all fields.
 
 Choose exactly one timer from ignition on, active charging, then parked. Keep 2, 5 and 15 minutes configurable. A fresh comprehensive push can defer a read. Share cooldowns, respect Retry-After, back off transient failures and suspend denied access. Keep the existing full interval, alert-triggered reads and status checks independent. Test mode transitions, simultaneous push, malformed or partial responses, restart and timer cancellation before changing this behavior.
+
+## 0.5.30 — Negotiate mobile permissions at login and renewal
+
+This supersedes the charge-limit-only trigger in 0.5.19 and 0.5.25. The test vehicle reported HTTP 403 when submitting three eligible remote commands. Its last catalog showed an ordinary grant. That observation does not establish why GM refused the requests.
+
+Use the existing serialized exchange at garage discovery and automatic mobile renewal. Obtain an ordinary grant before requesting the optional scope, preserving the 0.5.27 comparison against actual permissions, including any hidden names. Skip the second request for an unreadable ordinary grant or an existing `priv` grant. Require the same set of vehicles because discovery precedes vehicle selection. An upgraded token must remain usable beyond the 60-second renewal margin.
+
+Install one winner per cycle. Never publish the intermediate token to other callers. Keep the ordinary grant on refusal, omission or an unusable upgrade. Propagate revocation and cooldowns. Keep both mobile candidates out of storage, logs and diagnostics. Do not retry the exchange from the charge-limit path or after a denied command. Preserve the charge-limit grant requirement. A GM permission never substitutes for eligibility, required verification or confirmation of execution.

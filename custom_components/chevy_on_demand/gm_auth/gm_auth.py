@@ -43,6 +43,16 @@ from .scope_diagnostics import UPGRADE_SCOPE, ScopeReport, response_words, scope
 SaveToken = Callable[[str], Awaitable[None]]
 
 
+@dataclass(frozen=True, repr=False)
+class _MobileGrant:
+    """Candidate bearer held only while negotiating a shared GM session."""
+
+    token: str
+    expires: float
+    vins: frozenset[str]
+    scopes: frozenset[str] | None
+
+
 def _granted_scopes(scope: object) -> frozenset[str] | None:
     """Retain the complete grant only in memory, separate from filtered diagnostics."""
     words = response_words(scope)
@@ -136,6 +146,7 @@ class GMAuth:
         self.mobile_generation = 0
         self._gm_scopes: frozenset[str] | None = None
         self._scope_reports: dict[str, ScopeReport] = {}
+        self.priv_request = "not_requested"
         self.charge_limit_priv = "not_requested"
         self.authorized_vins: list[str] = []
         self._ms_token = ""
@@ -310,13 +321,16 @@ class GMAuth:
                     return self._gm_token
                 # A failed renewal must not leave the previous grant on display.
                 self._gm_scopes = None
+                self.priv_request = "not_requested"
+                self._scope_reports.clear()
                 await self._ensure_account_token()
                 return await self._exchange()
             except AuthError:
                 self._revoked = True
                 raise
             except CloudError as error:
-                self._blocked_until = now + max(30, error.retry_after)
+                delay = max(60 if error.status == 429 else 30, error.retry_after)
+                self._blocked_until = time.monotonic() + delay
                 raise
             except OSError:
                 self._blocked_until = now + 30
@@ -350,45 +364,74 @@ class GMAuth:
         )
 
     async def _exchange(self) -> str:
-        # A new ordinary exchange starts a new comparison, even on failure.
-        self._scope_reports = {"ordinary": scope_report(GM_TOKEN_SCOPE)}
+        """Negotiate at discovery and renewal. Publish just one token under the lock."""
+        # GM may omit requested scopes such as msso. Compare actual grants, and
+        # keep the ordinary bearer available until the optional exchange finishes.
         try:
-            result = await self._request_mobile_token(GM_TOKEN_SCOPE)
+            ordinary = await self._mobile_grant("ordinary", GM_TOKEN_SCOPE)
         except CloudError as error:
             error.stage = "gm_token_exchange"
             if error.invalid_grant or error.status in (401, 403):
                 raise AuthError from None
             raise
-        return self._install_mobile_token(result)
 
-    def _install_mobile_token(self, result: dict[str, Any], *, upgrade_vin: str | None = None) -> str:
-        """Validate before replacing the one shared mobile token under the account lock."""
+        grant = ordinary
+        if not ordinary.scopes:
+            self.priv_request = "ordinary_scope_unknown"
+        elif "priv" in ordinary.scopes:
+            self.priv_request = "existing"
+        else:
+            grant = await self._prefer_priv(ordinary)
+
+        # The ordinary token's lifetime started before the second request.
+        if grant.expires <= time.monotonic():
+            raise CloudError(stage="gm_token_exchange", reason="invalid_token")
+        self.mobile_generation += 1
+        self.authorized_vins = sorted(grant.vins)
+        self._gm_token = grant.token
+        self._gm_expires = grant.expires
+        self._gm_scopes = grant.scopes
+        return grant.token
+
+    async def _prefer_priv(self, ordinary: _MobileGrant) -> _MobileGrant:
+        """Keep the ordinary session on refusal, never bypass revocation or cooldown."""
+        self.priv_request = "failed"
+        try:
+            candidate = await self._mobile_grant("privileged", UPGRADE_SCOPE)
+        except CloudError as error:
+            if error.invalid_grant:
+                raise AuthError from None
+            if error.status == 429 or error.retry_after:
+                error.stage = "gm_token_exchange"
+                raise
+            if error.status in (401, 403) or error.oauth_error == "invalid_scope":
+                self.priv_request = "denied"
+            return ordinary
+
+        # Vehicle discovery runs before a vehicle is selected. Never switch
+        # vehicle lists or lose an unlisted account permission on an upgrade.
+        if candidate.vins != ordinary.vins:
+            self.priv_request = "vehicle_mismatch"
+            self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE)
+        elif not candidate.scopes or "priv" not in candidate.scopes:
+            self.priv_request = _priv_scope_label(candidate.scopes)
+        elif not ordinary.scopes or not ordinary.scopes.issubset(candidate.scopes):
+            self.priv_request = "incomplete"
+        elif candidate.expires <= time.monotonic() + 60:
+            self.priv_request = "short_lived"
+        else:
+            self.priv_request = "granted"
+            return candidate
+        return ordinary
+
+    async def _mobile_grant(self, label: str, requested: str) -> _MobileGrant:
+        self._scope_reports[label] = scope_report(requested)
+        result = await self._request_mobile_token(requested)
         token, lifetime, vins, claims = self._parse_mobile_token(result)
         scope = result.get("scope")
-        granted = _granted_scopes(scope)
-        if upgrade_vin is None:
-            self._scope_reports["ordinary"] = scope_report(GM_TOKEN_SCOPE, scope, claims)
-        else:
-            if upgrade_vin not in vins:
-                raise CloudError(reason="vehicle_not_authorized")
-            # Capture the reason for an incomplete grant before rejecting it.
-            # Never use the diagnostic lists or unverified claims to authorize.
-            self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE, scope, claims)
-            if granted is None or "priv" not in granted:
-                self.charge_limit_priv = _priv_scope_label(granted)
-                raise CloudError(reason="priv_scope_unconfirmed")
-            # GM may omit a requested scope (such as msso) from both responses.
-            # Every permission actually held by the current token must survive.
-            if not self._gm_scopes or not self._gm_scopes.issubset(granted):
-                raise CloudError(reason="incomplete_mobile_scope")
-            self.charge_limit_priv = "present"
-
-        self.mobile_generation += 1
-        self.authorized_vins = vins
-        self._gm_token = token
-        self._gm_expires = time.monotonic() + lifetime
-        self._gm_scopes = granted
-        return token
+        # Only the response scope establishes a grant. JWT claims are diagnostic.
+        self._scope_reports[label] = scope_report(requested, scope, claims)
+        return _MobileGrant(token, time.monotonic() + lifetime, frozenset(vins), _granted_scopes(scope))
 
     @staticmethod
     def _parse_mobile_token(result: dict[str, Any]) -> tuple[str, float, list[str], dict]:
@@ -432,7 +475,7 @@ class GMAuth:
         return token, lifetime, list(dict.fromkeys(vins)), claims
 
     async def charge_limit_token(self, current: str, vin: str) -> str:
-        """Upgrade only for an eligible target. Ordinary renewal requests the base scopes."""
+        """A charge target needs a confirmed grant. Never retry a refused exchange here."""
         async with self._lock:
             self.charge_limit_priv = "failed"
             now = self._check_session()
@@ -440,36 +483,14 @@ class GMAuth:
                 raise CloudError(reason="vehicle_not_authorized")
             if not self._gm_scopes:
                 raise CloudError(reason="ordinary_scope_unconfirmed")
-            if "priv" in self._gm_scopes:
-                self.charge_limit_priv = "existing"
-                return current
-
-            try:
-                await self._persist()
-                await self._ensure_account_token()
-                return await self._charge_limit_exchange(vin)
-            except AuthError:
-                self._revoked = True
-                raise
-            except CloudError as error:
-                # A refused optional scope leaves the standard session intact.
-                if error.retry_after or error.status == 429:
-                    delay = max(error.retry_after, 60 if error.status == 429 else 0)
-                    self._blocked_until = time.monotonic() + delay
-                raise
-
-    async def _charge_limit_exchange(self, vin: str) -> str:
-        self._scope_reports["privileged"] = scope_report(UPGRADE_SCOPE)
-        try:
-            result = await self._request_mobile_token(UPGRADE_SCOPE)
-            return self._install_mobile_token(result, upgrade_vin=vin)
-        except CloudError as error:
-            error.stage = "charge_limit_auth"
-            if error.invalid_grant:
-                raise AuthError from None
-            if error.status in (401, 403) or error.oauth_error == "invalid_scope":
-                self.charge_limit_priv = "denied"
-            raise
+            if "priv" not in self._gm_scopes:
+                if self.priv_request == "incomplete":
+                    raise CloudError(reason="incomplete_mobile_scope")
+                if self.priv_request in {"absent", "unknown", "denied"}:
+                    self.charge_limit_priv = self.priv_request
+                raise CloudError(reason="priv_scope_unconfirmed")
+            self.charge_limit_priv = "existing"
+            return current
 
     def check_charge_limit_token(self, token: str) -> None:
         """Opening GM One can outlast the grant or overlap another token exchange."""

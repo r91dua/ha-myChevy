@@ -223,11 +223,15 @@ To verify a response, check **Diagnostic → Notification history**. A recognize
 
 While **Push connection** is connected, HA makes no command status requests. If the receiver is disconnected or disabled and GM provided a trusted status link, HA checks the pending command every six seconds. Checks stop on reconnection, a final result or the original 90-second deadline. A disconnect does not restart the clock. Commands without a usable status link can remain unconfirmed. This fallback never resends a vehicle command. **Refresh EV telemetry** makes a single query and has no status link to poll.
 
-### Testing charging controls
+### Mobile authorization and charging controls
 
 **Charge limit** uses GM One `performSetChargingSettings`. The test Equinox accepted a target change with the earlier per-command authorization. Reusing the upgraded token across requests has only been tested with simulated replies.
 
-Since 0.5.25, HA uses one GM mobile token per integration entry. An eligible charge-limit change, including one from an automation, can request the additional `priv` permission. HA checks the selected vehicle and all required permissions before replacing the current token. Subsequent vehicle reads, commands and GM notification requests use the upgraded token too. The token stays in memory. Routine renewal and restart request ordinary permissions again. Only another eligible charge-limit change can request an upgrade.
+**New in 0.5.30.** At sign-in and each automatic mobile token renewal, HA first obtains an ordinary GM token. When GM reports its permissions and they omit `priv`, HA requests `priv` once. This can add one exchange per mobile session, including the first session after a restart. There is no new timer or extra exchange per poll. HA uses one in-memory token for reads, push management and commands.
+
+If GM refuses or omits `priv`, HA keeps the ordinary token. An upgrade must retain the same vehicles and every ordinary permission. Revocation still requires sign-in and GM cooldowns still apply. Charge-limit changes require a confirmed `priv` grant. Other eligible commands can use the ordinary token. HA never resends a command in response to a 403.
+
+The test Equinox showed HTTP 403 on flash lights, unlock and climate start. The response did not identify the cause. Automatic negotiation has been tested with simulated responses. GM decides whether each command is allowed even when it grants `priv`.
 
 After updating and restarting HA, press **Read vehicle data** once. Check **Diagnostic → GM command catalog**. Payload capture can stay off.
 
@@ -235,8 +239,9 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 | --- | --- |
 | `charge_limit_route` | `performSetChargingSettings` when the target is available. An empty value means HA has no eligible route. |
 | `gm_priv_scope` | `present` if GM listed the exact `priv` scope in the mobile token exchange, `absent` if a readable list omitted it, or `unknown` if no usable list is available. |
-| `gm_scope_diagnostics` | New in 0.5.26. Compare `ordinary` with `privileged` after one eligible target change. Each section appears only when HA attempts that exchange. |
-| `charge_limit_priv` | Last charge-limit authorization check since setup. `not_requested` before a check, `existing` when reusing a current grant, `present` for a successful upgrade, `absent` or `unknown` for an unconfirmed scope, `denied` for a refused exchange, or `failed` for another authorization error. |
+| `gm_priv_request` | Latest automatic check. `granted` means the upgrade succeeded and `existing` means GM already included it. `denied`, `absent` or `unknown` mean a refusal, omission or unreadable upgrade. `incomplete`, `vehicle_mismatch`, `short_lived` and `failed` describe other unsuccessful upgrades. `ordinary_scope_unknown` skips the upgrade. `not_requested` means none has started. |
+| `gm_scope_diagnostics` | Compare `ordinary` and `privileged` after the first read. Each section appears only when HA attempts that exchange. |
+| `charge_limit_priv` | Last charge-limit authorization check. `not_requested` is normal before a target change. `existing` means the current token had the required grant. Other values indicate a failed check. |
 | `ev_default_chrg` | `enabled`, `disabled` or `unknown` for the selected vehicle. An explicit denial blocks a target change. Missing data leaves the normal GM One eligibility checks in place. |
 | `ev_session_source` | `header` when GM supplied a session header, `body` for a login-body token, or `invalid_header` if HA discarded an unusable update. |
 | `ev_session_expiry` | `jwt` uses the token's expiry with a 30-second margin. `fallback` uses 30 minutes when no expiry is available. |
@@ -245,7 +250,7 @@ After updating and restarting HA, press **Read vehicle data** once. Check **Diag
 
 **Scope validation in 0.5.27.** HA still requests all five permissions for an upgrade. GM must return `priv` and every permission it actually granted to the current mobile token. On the test Equinox, GM omitted `msso` from both responses in 0.5.26. That combination now passes the local scope check. If GM grants `msso` on the ordinary token, the upgrade must preserve it too. HA keeps the current token and stops the change if it cannot read the ordinary grant or the upgrade loses a permission.
 
-After one intended charge-limit change, open `gm_scope_diagnostics` before restarting or renewing the session. Both `missing` lists can still show `msso` after a successful upgrade. Check **Last remote command** and the measured charge target separately to verify the vehicle response.
+Both `missing` lists can show `msso` after a successful upgrade. You can verify authorization without sending a command. Check the active scope and request outcome together.
 
 | Field in each exchange | Meaning |
 | --- | --- |
@@ -256,9 +261,9 @@ After one intended charge-limit change, open `gm_scope_diagnostics` before resta
 
 Only those five names can appear. A missing or unreadable source shows `null`. A new ordinary exchange starts a fresh comparison. Reusing an existing grant makes no extra request. The comparison clears on integration reload or restart.
 
-`gm_priv_scope` describes the current mobile token at the last catalog update. After an upgrade, look for `present` on both `gm_priv_scope` and `charge_limit_priv`. A second eligible change while the token remains valid should show `charge_limit_priv: existing`. After renewal the two labels can differ because the last charge-limit check is historical.
+Look for `gm_priv_scope` set to `present` and `gm_priv_request` set to `granted` or `existing`. The catalog describes the mobile session at its last update. `charge_limit_priv` is historical and may differ after renewal.
 
-If GM omits a required permission or the selected vehicle, HA keeps the prior token and stops before sending the target. A token change requires a fresh GM One session on the next EV operation. GM can still refuse the write. **Last remote command** distinguishes requesting authorization from submitting the EV command. HA does not collect a PIN or reproduce the app's regional verification flow.
+If the upgrade loses a required permission or changes vehicle access, HA keeps the ordinary token and stops charge-limit changes. A token change requires a fresh GM One session on the next EV operation. HA does not collect a PIN or change GM verification requirements.
 
 The `ev_session_*` fields describe the last EV session observed since setup. They can remain visible after a rejection. They do not prove the session is still valid. HA requests a fresh session only when needed by a vehicle operation. No extra timer or login is required.
 

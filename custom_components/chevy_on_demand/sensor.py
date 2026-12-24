@@ -427,6 +427,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
                 "charge_limit_route": snapshot.capability.charge_limit_route,
                 "ev_default_chrg": snapshot.capability.ev_default_chrg,
                 "gm_priv_scope": self.coordinator.client.auth.gm_priv_scope,
+                "gm_priv_request": self.coordinator.client.auth.priv_request,
                 "charge_limit_priv": self.coordinator.client.auth.charge_limit_priv,
                 "gm_scope_diagnostics": self.coordinator.client.auth.scope_diagnostics,
                 **self.coordinator.client.ev_diagnostics(self.coordinator.vin),

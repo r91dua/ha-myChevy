@@ -163,7 +163,9 @@ async def test_charge_target_reuses_ev_context_until_refusal_then_opens_a_new_se
         renew.assert_not_awaited()
         # Only an independent user read may open a new session here.
         await vehicle.metrics(VIN)
-        renew.assert_awaited_once_with("onstar gmoc user msso")
+        assert [call.args[0] for call in renew.await_args_list] == [
+            "onstar gmoc user msso", "onstar gmoc user msso priv",
+        ]
         assert vehicle.auth.gm_priv_scope == "absent"
     init, first, details, post, renewed, last = request.await_args_list
     assert details.kwargs["headers"]["app-version"] == "8.24.0"

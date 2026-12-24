@@ -7,7 +7,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | Responsibility | Where to look |
 | --- | --- |
 | Browser sign-in, vehicle selection, options and reauthentication | `config_flow.py` and `gm_auth/` |
-| Mobile scopes and charge-limit authorization | Only `VehicleClient.send` for an eligible target calls `GMAuth.charge_limit_token`. Both ordinary renewal and a successful upgrade replace the shared mobile token in `GMAuth._install_mobile_token`. A generation counter binds the cached GM One sessions to that token without copying it. The catalog shows the current scope and last target authorization outcome separately. |
+| Mobile scopes and charge-limit authorization | Login discovery and later callers share `GMAuth.access_token`. Under its lock, `_exchange` obtains the ordinary grant, calls `_prefer_priv` when appropriate and installs one winner. Only this installation advances the session generation. `charge_limit_token` checks the current grant without requesting another. |
 | Scope comparison | `GMAuth` compares the full sets of permissions reported by GM for the current and proposed tokens under the account lock. `gm_auth/scope_diagnostics.py` filters the separate display lists to known names. `sensor.py` exposes a copy in the GM command catalog. |
 | Config entry migration, restoring state, starting and stopping services, removal | `__init__.py` |
 | GM requests, advertised commands, allowed routes, receipts and status links | `http.py` and `vehicle.py` |

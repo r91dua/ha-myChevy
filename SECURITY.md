@@ -30,9 +30,9 @@ The integration requests private file permissions and atomic writes for its HA s
 
 ## GM mobile scope diagnostic
 
-An eligible charge-limit change can request broader GM account access. This applies to automations as well as manual changes. Restrict access to the number entity. A successful upgrade replaces the entry's in-memory mobile token. Subsequent requests, including background reads and GM notification management, carry the additional permission until renewal, rejection or restart. Ordinary renewal requests the base scopes. Neither the mobile token nor its GM One session is saved to disk. GM controls the grant, its lifetime and the final command decision.
+Starting in 0.5.30, HA automatically requests broader GM access at sign-in and when renewing the mobile token. Background activity can trigger renewal even if no one uses a remote control. A granted `priv` scope is shared by reads, push management and commands. Restrict access to HA and its automations. The ordinary token remains available during negotiation. HA keeps only the selected mobile token and GM One session in memory. The private refresh-token storage and browser permissions are unchanged.
 
-The GM command catalog exposes fixed labels for the current mobile scope (`gm_priv_scope`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
+The GM command catalog exposes fixed labels for the current scope (`gm_priv_scope`), latest automatic check (`gm_priv_request`) and last charge-limit authorization check (`charge_limit_priv`). HA history may retain these labels. The integration keeps them out of the vehicle snapshot and token store. It never logs or saves the raw response scope for these diagnostics.
 
 Starting in 0.5.27, HA keeps the complete set of granted permission names in memory alongside the current mobile token. The upgrade must include `priv` and preserve every granted permission, including names outside the five shown in HA. A missing or unreadable grant blocks replacement. HA excludes the full set from logs, entities and storage.
 
