@@ -121,9 +121,9 @@ class Notification:
 
 
 class NotificationHistory:
-    def __init__(self, hass, entry, vehicle, *, save_payloads=False):
+    def __init__(self, hass, entry, vehicle, *, vin=None, save_payloads=False):
         self.save_payloads = save_payloads
-        self.store = history_store(hass, entry)
+        self.store = history_store(hass, entry, vin)
         self.vehicle = vehicle
         self.records = deque(maxlen=LIMIT)
         self.notify = None

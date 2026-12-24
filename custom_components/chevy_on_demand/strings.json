@@ -17,10 +17,10 @@
         "description": "Vehicle discovery stopped. {status}. Submit to retry using this session."
       },
       "vehicle": {
-        "title": "Select a vehicle",
-        "description": "Home Assistant reads the vehicle once after you add it. Choose how often to read it after that and how to display its readings.",
+        "title": "Select vehicles",
+        "description": "Choose one or more vehicles. Each gets one initial read. These polling settings apply to all selected vehicles initially. You can adjust them individually later.",
         "data": {
-          "vin": "Vehicle",
+          "vin": "Vehicles",
           "push_enabled": "Enable GM push notifications",
           "read_on_charge": "Read vehicle data after charging alerts",
           "save_notification_payloads": "Save notification payloads",
@@ -36,7 +36,7 @@
         },
         "data_description": {
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
-          "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
+          "read_on_charge": "Read GM’s stored data for the vehicle identified by a charging alert.",
           "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
           "poll_interval_minutes": "Use 0 for on demand or 1440 for daily reads. This schedule is separate from Digital Twin.",
           "digital_twin_enabled": "Read cached measurements and location in one query per cycle. Frequent reads can lead to GM rate limits or account restrictions. Intervals below apply only when enabled."
@@ -51,7 +51,8 @@
       "invalid_vehicle": "Select a vehicle from this account."
     },
     "abort": {
-      "already_configured": "This Chevrolet account is already configured.",
+      "already_configured": "Use Configure on the existing Chevrolet account and choose Manage vehicles.",
+      "vehicles_configured": "The vehicles for this account are already configured.",
       "sign_in_unavailable": "Home Assistant could not load the GM sign-in service.",
       "invalid_account": "GM did not return a verified account identity.",
       "access_denied": "GM did not authorize this session to read the garage.",
@@ -64,7 +65,7 @@
     "step": {
       "init": {
         "title": "Push notifications, polling and display units",
-        "description": "Choose units for the vehicle’s sensors. Automatic uses the integration and Home Assistant defaults.",
+        "description": "Polling below applies to {vehicle}. Push, payload capture, charging alert reads and units apply to the whole account. Choose Manage vehicles to add or remove cars, or choose another vehicle to edit its polling.",
         "data": {
           "push_enabled": "Enable GM push notifications",
           "read_on_charge": "Read vehicle data after charging alerts",
@@ -77,18 +78,45 @@
           "distance_unit": "Distance (range and odometer)",
           "pressure_unit": "Tire pressure",
           "temperature_unit": "Temperature",
-          "efficiency_unit": "EV energy efficiency"
+          "efficiency_unit": "EV energy efficiency",
+          "next_step": "After saving"
         },
         "data_description": {
           "push_enabled": "Register Home Assistant as a separate GM notification device. Turning this off pauses listening. Removing the integration requests removal of this device.",
-          "read_on_charge": "Read GM’s stored data for a charging alert that matches this VIN. The vehicle is not asked to wake up.",
+          "read_on_charge": "Read GM’s stored data for the vehicle identified by a charging alert.",
           "save_notification_payloads": "Saves unredacted Firebase messages and filtered HTTP status replies with full results. Anyone who can view Notification history may see VINs, locations, private messages, links and sensitive IDs. Turning this off deletes saved payloads and keeps summaries.",
           "poll_interval_minutes": "Use 0 for on demand or 1440 for daily reads. This schedule is separate from Digital Twin.",
           "digital_twin_enabled": "Read cached measurements and location in one query per cycle. Frequent reads can lead to GM rate limits or account restrictions. Intervals below apply only when enabled."
         }
+      },
+      "vehicles": {
+        "title": "Manage vehicles",
+        "description": "Keep every vehicle you want to use, including existing vehicles. Additional cars get one initial read and start with scheduled polling off. Changing the selection reloads the integration.",
+        "data": {"vehicles": "Vehicles to keep in Home Assistant"}
+      },
+      "confirm_remove": {
+        "title": "Confirm removal",
+        "description": "Removing {vehicles} deletes their Home Assistant entities, saved readings and notification histories. Automations targeting those entities may stop working. Leave unchecked to return to selection.",
+        "data": {"confirm": "Remove these vehicles from Home Assistant"}
+      },
+      "polling": {
+        "title": "Vehicle polling",
+        "description": "Configure polling for {vehicle}. Use 0 for on-demand full reads. Digital Twin polling applies to EVs only.",
+        "data": {
+          "poll_interval_minutes": "Full vehicle data interval",
+          "digital_twin_enabled": "Enable Digital Twin polling",
+          "digital_twin_parked_minutes": "Digital Twin parked interval",
+          "digital_twin_driving_minutes": "Digital Twin driving interval",
+          "digital_twin_charging_minutes": "Digital Twin charging interval"
+        }
       }
     },
+    "abort": {
+      "garage_unavailable": "Unable to read the GM garage. Check the connection or sign-in and try again later. Your selection is unchanged.",
+      "garage_changed": "The configured vehicles changed. Open Configure again."
+    },
     "error": {
+      "invalid_vehicle": "Keep at least one vehicle. To remove all vehicles, remove the integration entry.",
       "invalid_poll_interval": "Enter whole minutes within the allowed range."
     }
   }

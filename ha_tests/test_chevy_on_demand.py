@@ -1591,3 +1591,74 @@ async def test_discovery_error_preserves_request_stage(hass: HomeAssistant, erro
         result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"redirect": "fixture-callback"})
         assert result["step_id"] == "retry"
         assert result["description_placeholders"]["status"] == summary
+
+
+async def test_0530_saved_entry_keeps_named_sensor_device_and_existing_button_target(hass):
+    """Start with preexisting HA registry entries and the 0.5.30 disk layout."""
+    from custom_components.chevy_on_demand.storage import token_store
+
+    entry = MockConfigEntry(
+        domain=DOMAIN, unique_id=account_key("fixture"), title="Garage EV", minor_version=4,
+        data={"vin": TEST_VIN, "make": EQUINOX.make, "model": EQUINOX.model,
+              "device_id": "existing-device", "is_electric": True},
+        options={"push_enabled": False, CONF_POLL_INTERVAL: 1440, "distance_unit": "mi"},
+    )
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, TEST_VIN)}, name="Garage EV",
+    )
+    registry = er.async_get(hass)
+    existing = [
+        registry.async_get_or_create(
+            platform, DOMAIN, f"{TEST_VIN}_{key}", config_entry=entry, device_id=device.id,
+            suggested_object_id=f"garage_existing_{key}",
+        )
+        for platform, key in (("sensor", "battery"), ("button", "manual_refresh"))
+    ]
+    await token_store(hass, entry.unique_id).async_save({"subject": "fixture", "refresh_token": "fixture"})
+    snapshot = Snapshot()
+    snapshot.metrics = Metrics.from_record({"soc": 54, "ts": DIAGNOSTIC_TIME})
+    snapshot.fetched_at["charging"] = DIAGNOSTIC_TIME
+    await snapshot_store(hass, entry.entry_id).async_save(snapshot.as_cache())
+    with (
+        patch.object(GMAuth, "access_token", AsyncMock(return_value="fixture")),
+        patch.object(VehicleClient, "vehicles", AsyncMock()) as discover,
+        patch.object(VehicleClient, "metrics", AsyncMock(return_value=Metrics.from_record({"soc": 67}))) as read,
+        patch.object(VehicleClient, "health", AsyncMock(return_value=VehicleHealth())),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport())),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        discover.assert_not_awaited()
+        read.assert_not_awaited()
+        assert float(hass.states.get(existing[0].entity_id).state) == 54
+        assert entry.runtime_data.update_interval == timedelta(days=1)
+        assert entry.options["distance_unit"] == "mi"
+        for original in existing:
+            row = registry.async_get(original.entity_id)
+            assert (row.id, row.device_id, row.unique_id) == (original.id, device.id, original.unique_id)
+        await hass.services.async_call("button", "press", {"entity_id": existing[1].entity_id}, blocking=True)
+        read.assert_awaited_once_with(TEST_VIN)
+        assert float(hass.states.get(existing[0].entity_id).state) == 67
+        await hass.config_entries.async_remove(entry.entry_id)
+
+
+@pytest.mark.parametrize("endpoint", ["health", "metrics"])
+async def test_misrouted_vehicle_read_is_rejected(endpoint):
+    other = "1GC00000000005678"
+    auth = SimpleNamespace(
+        session=object(), device_id="fixture-device", access_token=AsyncMock(return_value="fixture"),
+        authorized_vins=[TEST_VIN, other],
+    )
+    client = VehicleClient(auth)
+    response = {"diagnostics": [], "vin": other} if endpoint == "health" else {
+        "results": [{"vin": other, "vehicleId": "fixture-car", "soc": 75}],
+    }
+    session = SimpleNamespace(vehicle_id="fixture-car", token="fixture", architecture="unknown", sid="fixture")
+    with (
+        patch.object(client, "_ev_session", AsyncMock(return_value=session)),
+        patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(return_value=response)),
+        pytest.raises(CloudError) as error,
+    ):
+        await getattr(client, endpoint)(TEST_VIN)
+    assert error.value.reason == "unexpected_vehicle"

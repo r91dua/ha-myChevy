@@ -2,7 +2,7 @@
 
 **Chevrolet On Demand** is an experimental Home Assistant integration built for personal use. It has been tested on **one vehicle only, a 2025 Chevrolet Equinox EV**. It is an unofficial project with no affiliation with General Motors, Chevrolet or OnStar.
 
-The integration reads vehicle data from GM, can listen for push notifications and offers remote controls when GM reports that they are eligible. It uses undocumented services that may change or stop working. Each GM account can have one selected vehicle.
+The integration reads vehicle data from GM, can listen for push notifications and offers remote controls when GM reports that they are eligible. It uses undocumented services that may change or stop working. Starting with 0.6.0 you can select multiple authorized vehicles under one GM account. Multi-vehicle behavior has been tested with simulated responses only.
 
 > **Before installing**
 >
@@ -43,9 +43,22 @@ If you already have a configured vehicle, keep its existing entry and skip the s
 1. After installation, open **Settings → Devices & services → Add integration → Chevrolet On Demand**.
 2. Open the GM sign-in link in a desktop browser. Open the browser's Network panel and enable **Preserve log** before signing in. Complete the login and MFA on GM's site.
 3. Find the redirect beginning with `msauth.com.gm.mychevrolet://auth` in the request list or the final redirect's Location header. Copy the complete URL from this attempt into Home Assistant's **Authorization callback** field. The browser may say it cannot open the app. Keep the callback private, clear the clipboard and close the Network panel. Never share a network export.
-4. Select the vehicle, display units and data preferences. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Full vehicle data interval** at `0` for on-demand reads.
+4. Select one or more vehicles, display units and data preferences. Each selected vehicle gets one initial read and the chosen polling settings. **Push is enabled by default for a new setup.** This includes [automatic alert enrollment](#automatic-notification-enrollment). Uncheck it before submitting if you do not want another receiver registered with GM. Leave **Full vehicle data interval** at `0` for on-demand reads.
 
 Change options under **Settings → Devices & services → Chevrolet On Demand → Configure**. Older entries may need push enabled manually. Disable the old standalone Chevrolet Push listener before using this integration.
+
+### Add another vehicle to an existing account
+
+1. Install 0.6.0 and restart Home Assistant. Keep the current entry. There is no need to sign in again if your session is valid. Your existing device, entity IDs, options and saved data stay in place.
+2. Go to **Settings → Devices & services → Chevrolet On Demand → Configure**. Under **After saving**, choose **Manage vehicles** and submit. This reads your GM garage. Only vehicles listed by GM and authorized for this session can be added. Each VIN can belong to one configured account.
+3. Leave your current vehicle checked. Select the additional vehicles and submit. The integration reloads, so wait for pending commands to finish first. New vehicles get one initial read. Scheduled full reads and Digital Twin polling start off for later additions.
+4. Check each device and its battery or fuel readings before using remote controls. For a second car, go back to **Configure → After saving** and choose its **Polling** option. The first vehicle’s schedule is on the main form. Each vehicle adds its own API traffic.
+
+**Shared across the account** — sign-in, token renewal, push connection, charging-alert read preference, payload capture and display units. Each device has its own sensors, supported commands, cabin target, timers, saved readings, alert preferences and 50-entry notification history.
+
+**Automations** — existing entity and device targets stay the same. For automations listening to `chevy_push_received`, filter on the specific vehicle’s **Push connection** `entity_id`. All vehicles share the same `config_entry_id`. Once the account has been configured for multiple vehicles or switched vehicles, only messages with one identifiable selected VIN are routed, even if you later return to one car. Ambiguous and account-wide messages without a VIN are skipped.
+
+To remove a car, deselect it and confirm. This deletes only that car’s local entities, saved readings and notification history. Keep at least one car. Removing the entire integration entry removes every configured vehicle and attempts to unregister the shared receiver. If the garage request fails, the existing selection stays in place.
 
 ## Updates
 
@@ -160,7 +173,7 @@ Check that your phone still receives its usual alerts. GM decides what to send. 
 
 ### Inspect a notification payload
 
-**Privacy change in 0.5.10.** If capture is already enabled, all new Firebase messages appear without field redaction. This includes lock, unlock, climate, charging, unknown events and messages for other vehicles delivered to this receiver. Anyone who can read the sensor may see VINs, URLs, request references, message IDs, GPS coordinates, private text or secrets in the delivery. Disable capture before upgrading if you do not want these details stored. Never post the history publicly.
+**Payload privacy.** With capture enabled, Firebase messages routed to a vehicle appear without field redaction. Single-vehicle accounts that have never switched vehicles also retain unknown and unmatched deliveries. With multi-vehicle routing, each history only receives new messages with a matching VIN. Anyone who can read the sensor may see VINs, URLs, request references, message IDs, GPS coordinates, private text or secrets in the delivery. Disable capture before upgrading if you do not want these details stored. Never post the history publicly.
 
 **Save notification payloads** is off by default. For troubleshooting, open **Settings → Devices & services → Chevrolet On Demand → Configure**, enable payload capture, and submit. You can also choose this option during initial setup. Capturing a status response does not require a connected push receiver.
 

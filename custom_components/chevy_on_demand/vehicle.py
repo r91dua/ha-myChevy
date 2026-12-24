@@ -520,6 +520,8 @@ class VehicleClient:
 
     async def health(self, vin: str) -> VehicleHealth:
         response = await self._get_vehicle_data(vin, f"{HEALTH_URL}/{vin}")
+        if response.get("vin", vin) != vin:
+            raise CloudError(reason="unexpected_vehicle")
         return vehicle_health(response)
 
     def _ev_params(self, vin: str, sid: str) -> dict[str, str]:
@@ -596,6 +598,8 @@ class VehicleClient:
         if isinstance(records, list):
             for item in records:
                 if isinstance(item, dict) and item.get("vehicleId") == vehicle_id:
+                    if response.get("vin", vin) != vin or item.get("vin", vin) != vin:
+                        raise CloudError(stage="charging", reason="unexpected_vehicle")
                     metrics = Metrics.from_record(item)
                     if metadata.ev_token is not None:
                         _check_charging_response(response, vin, vehicle_id, request_id)

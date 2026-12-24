@@ -12,8 +12,9 @@ from .telemetry import Scalar
 async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    if entry.runtime_data.is_electric is not False:
-        async_add_entities([VehicleTracker(entry.runtime_data)])
+    for coordinator in entry.runtime_data.garage.values():
+        if coordinator.is_electric is not False:
+            async_add_entities([VehicleTracker(coordinator)])
 
 
 class VehicleTracker(CoordinatorEntity[OnDemandCoordinator], TrackerEntity):

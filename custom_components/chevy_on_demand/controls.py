@@ -8,17 +8,18 @@ from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import DOMAIN, ChevyConfigEntry
+from .garage import registered_device
 
 
 @callback
 def async_add_supported_controls(
     entry: ChevyConfigEntry,
+    coordinator,
     platform: str,
     async_add_entities: AddConfigEntryEntitiesCallback,
     controls: Sequence[Entity],
 ) -> None:
     """Keep unsupported controls off the vehicle page and retain registry IDs."""
-    coordinator = entry.runtime_data
     registry = er.async_get(coordinator.hass)
     devices = dr.async_get(coordinator.hass)
     added = set()
@@ -26,7 +27,7 @@ def async_add_supported_controls(
     @callback
     def update_controls() -> None:
         new_controls = []
-        device = devices.async_get_device(identifiers=coordinator.device["identifiers"])
+        device = registered_device(devices, entry, coordinator.vin)
         for control in controls:
             unique_id = control.unique_id
             if unique_id is None:

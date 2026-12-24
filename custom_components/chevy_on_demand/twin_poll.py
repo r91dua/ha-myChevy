@@ -62,7 +62,7 @@ class TwinPoll:
         }
 
     async def configure(self):
-        options = self.owner.config_entry.options
+        options = self.owner.poll_options
         intervals = {}
         if options.get(CONF_TWIN) and self.owner.is_electric is not False:
             intervals = {mode: int(options.get(key, default)) for mode, (key, default) in INTERVALS.items()}

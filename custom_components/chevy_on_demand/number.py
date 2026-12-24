@@ -15,8 +15,9 @@ from .vehicle import Command
 async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    if entry.runtime_data.is_electric is not False:
-        async_add_supported_controls(entry, "number", async_add_entities, [ChargeTarget(entry.runtime_data)])
+    for coordinator in entry.runtime_data.garage.values():
+        if coordinator.is_electric is not False:
+            async_add_supported_controls(entry, coordinator, "number", async_add_entities, [ChargeTarget(coordinator)])
 
 
 class ChargeTarget(CoordinatorEntity[OnDemandCoordinator], NumberEntity):

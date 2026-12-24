@@ -21,11 +21,11 @@ from .ev_push import EVResponse, ev_response
 from .google_receiver import firebase_settings, google_receiver
 from .http import CloudError
 from .notification_history import Notification, NotificationHistory
-from .notifications import classify, digest, notification_type
+from .notifications import classify, delivery_vin, digest, notification_type
 from .payload import CONF_SAVE_PAYLOADS
 from .push_api import Notifications
 from .push_client import ChevroletPushClient
-from .storage import push_store
+from .storage import enrollment_store, push_store
 from .vehicle import CommandStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,9 +49,9 @@ def load_receiver(path):
     return vehicle, credentials
 
 
-def belongs_to(record, entry):
+def belongs_to(record, entry, vin=None):
     return (isinstance(record, dict) and record.get("device") == entry.data["device_id"]
-            and record.get("account") == entry.unique_id and record.get("vehicle") == digest(entry.data["vin"]))
+            and record.get("account") == entry.unique_id and record.get("vehicle") == digest(vin or entry.data["vin"]))
 
 
 class PushManager:
@@ -61,11 +61,13 @@ class PushManager:
         self.hass = hass
         self.entry = entry
         self.coordinator = coordinator
-        self.store = push_store(hass, entry)
+        self.primary = coordinator.vin == entry.data["vin"]
+        self.store = (push_store(hass, entry) if self.primary
+                      else enrollment_store(hass, entry, coordinator.vin))
         self.enrollment = Enrollment(self)
         self.vehicle = digest(coordinator.vin)
         self.history = NotificationHistory(
-            hass, entry, self.vehicle, save_payloads=entry.options.get(CONF_SAVE_PAYLOADS) is True
+            hass, entry, self.vehicle, vin=coordinator.vin, save_payloads=entry.options.get(CONF_SAVE_PAYLOADS) is True
         )
         self.attributes = {"registration": "disabled", "messages": 0, "discarded_messages": 0}
         self.connected = False
@@ -80,7 +82,13 @@ class PushManager:
         self._enabled = False
         self._updates: set[asyncio.Task] = set()
 
+    def _others(self):
+        return [car.push for car in self.coordinator.garage.values() if car.push is not self]
+
     def _state(self, status, connected=False):
+        if self.primary:
+            for other in self._others():
+                other._state(status, connected)
         self.attributes["registration"] = status
         self.connected = connected
         if connected:
@@ -108,6 +116,8 @@ class PushManager:
                     await asyncio.gather(*self._updates, return_exceptions=True)
                 self._state("disabled")
                 return
+            if not self.primary:
+                return  # Connection state comes from the account listener.
             self.task = self.entry.async_create_background_task(
                 self.hass, self._run(verify), "Chevrolet push receiver"
             )
@@ -179,6 +189,24 @@ class PushManager:
         await self.store.async_save(record)
         return record, api, prefs
 
+    async def _enroll_garage(self, record, api, prefs):
+        """Serialize preference checks. Secondary stores never hold FCM keys."""
+        if needs_enrollment(record):
+            await self.enrollment.run(record, api, prefs)
+        for other in self._others():
+            try:
+                saved = await other.store.async_load() or {}
+                if not needs_enrollment(saved):
+                    other._restore_preferences(saved)
+                    other.enrollment.restore(saved)
+                    if other.notify:
+                        other.notify()
+                    continue
+                client = other.coordinator.client
+                await other.enrollment.run(saved, Notifications(client, other.coordinator.vin), None)
+            except Exception:
+                other.enrollment.set_status("unavailable")
+
     async def _run(self, verify):
         if {"chevy_push.binary_sensor", "binary_sensor.chevy_push"} & self.hass.config.components:
             self._state("standalone_listener_active")
@@ -197,12 +225,15 @@ class PushManager:
         enrollment = None
         if not needs_enrollment(record):
             self.enrollment.restore(record)
-        elif api is not None:
+        if api is not None and (needs_enrollment(record) or self._others()):
             enrollment = self.entry.async_create_background_task(
-                self.hass, self.enrollment.run(record, api, prefs), "Chevrolet notification enrollment"
+                self.hass, self._enroll_garage(record, api, prefs), "Chevrolet notification enrollment"
             )
-        else:
-            self.enrollment.set_status("unavailable")
+        elif api is None:
+            if needs_enrollment(record):
+                self.enrollment.set_status("unavailable")
+            for other in self._others():
+                other.enrollment.set_status("unavailable")
         del api, prefs
         try:
             await self._listen(record["credentials"])
@@ -270,6 +301,16 @@ class PushManager:
     @callback
     def _receive(self, payload, persistent_id, context):
         """Process the original delivery and expose only metadata on the event bus."""
+        garage = self.coordinator.garage
+        if len(garage) > 1 or "storage_anchor" in self.entry.data:
+            # Choose exactly one destination before capture, events, command
+            # correlation or refresh. Never broadcast an ambiguous payload.
+            if car := garage.get(delivery_vin(payload)):
+                car.push._deliver(payload, persistent_id)
+            return
+        self._deliver(payload, persistent_id)
+
+    def _deliver(self, payload, persistent_id):
         fingerprint = sha256(persistent_id.encode()).hexdigest() if persistent_id else None
         if fingerprint:
             if fingerprint in self._seen:

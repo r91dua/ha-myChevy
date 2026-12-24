@@ -15,7 +15,11 @@ from .vehicle import CLIMATE_COMMANDS, DIRECT_COMMANDS, Command
 async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    coordinator = entry.runtime_data
+    for coordinator in entry.runtime_data.garage.values():
+        _add_vehicle(hass, entry, coordinator, async_add_entities)
+
+
+def _add_vehicle(hass, entry, coordinator, async_add_entities):
     registry = er.async_get(hass)
     legacy: list[ButtonEntity] = [RefreshButton(coordinator)]
     if coordinator.is_electric is not False:
@@ -30,7 +34,7 @@ async def async_setup_entry(
         elif registry.async_get_entity_id("button", DOMAIN, button.unique_id):
             legacy.append(button)
     async_add_entities(legacy)
-    async_add_supported_controls(entry, "button", async_add_entities, controls)
+    async_add_supported_controls(entry, coordinator, "button", async_add_entities, controls)
 
 
 class RefreshButton(ButtonEntity):

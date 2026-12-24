@@ -21,12 +21,13 @@ from .commands import CommandManager
 from .ev_metrics import Metrics, merge_ev_record, reported_time
 from .ev_push import EVResponse
 from .ev_session import error_detail
+from .garage import CONF_POLL_INTERVAL, local_options, vehicles
 from .http import AuthError, CloudError
 from .notification_history import Notification
 from .push import PushManager
 from .snapshot import Snapshot
 from .status_poll import merge_status, status_sections
-from .storage import DOMAIN, snapshot_store
+from .storage import DOMAIN, snapshot_store, vehicle_key
 from .twin_poll import TwinPoll
 from .vehicle import (
     CABIN_START_COMMAND,
@@ -36,10 +37,10 @@ from .vehicle import (
     Command,
     CommandPoll,
     CommandStatus,
+    Vehicle,
     VehicleClient,
 )
 
-CONF_POLL_INTERVAL = "poll_interval_minutes"
 MANUAL_REFRESH_STATUS = "manual_refresh_status"
 EV_REFRESH_STATUS = "ev_refresh_status"
 _LOGGER = logging.getLogger(__name__)
@@ -56,25 +57,26 @@ class RefreshResult:
 class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
     """Share vehicle reads and the GM cooldown across all refresh triggers."""
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: VehicleClient) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, client: VehicleClient, *, vehicle: Vehicle) -> None:
+        self.vin = vehicle.vin
+        self.garage = {self.vin: self}
         super().__init__(
             hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=self._interval(entry)
         )
         self.client = client
-        self.vin = entry.data["vin"]
-        self.is_electric = entry.data.get("is_electric")
+        self.is_electric = vehicle.is_electric
         self.device = DeviceInfo(
             identifiers={(DOMAIN, self.vin)},
-            manufacturer=entry.data["make"] or "Chevrolet",
-            model=entry.data["model"] or None,
-            name=entry.title,
+            manufacturer=vehicle.make or "Chevrolet",
+            model=vehicle.model or None,
+            name=vehicle.name,
         )
         # Serialize outbound reads, commands and status checks. Push must
         # still be able to update sensors while HTTP waits for the vehicle.
         self.request_lock = asyncio.Lock()
         # Compare timestamps and persist the winner under this shorter lock.
         self._snapshot_lock = asyncio.Lock()
-        self._snapshot_store = snapshot_store(hass, entry.entry_id)
+        self._snapshot_store = snapshot_store(hass, vehicle_key(entry, self.vin))
         self.push = PushManager(hass, entry, self)
         self._retry_at = 0.0
         self.twin = TwinPoll(self)
@@ -82,12 +84,17 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         self.commands = CommandManager(self)
         self._ev_query: str | None = None
 
-    @staticmethod
-    def _interval(entry: ConfigEntry) -> timedelta | None:
-        minutes = entry.options.get(CONF_POLL_INTERVAL, 0)
+    @property
+    def poll_options(self):
+        return local_options(self.config_entry, self.vin)
+
+    def _interval(self, entry: ConfigEntry) -> timedelta | None:
+        minutes = local_options(entry, self.vin).get(CONF_POLL_INTERVAL, 0)
         return timedelta(minutes=minutes) if minutes else None
 
     async def async_apply_options(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        if tuple(vehicles(entry)) != tuple(self.garage):
+            return  # Pending membership reload owns the transition.
         await self.push.configure()
         await self.twin.configure()
         interval = self._interval(entry)
@@ -329,11 +336,11 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
 
     @property
     def cooldown_remaining(self) -> float:
-        return max(0.0, self._retry_at - monotonic())
+        return max(0.0, max(car._retry_at for car in self.garage.values()) - monotonic())
 
     @property
     def in_cooldown(self) -> bool:
-        return monotonic() < self._retry_at
+        return self.cooldown_remaining > 0
 
     def record_retry(self, err: CloudError) -> None:
         delay = max(err.retry_after, 60 if err.status == 429 else 0)
@@ -359,7 +366,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
 
     @property
     def cabin_temperature_c(self) -> int | None:
-        value = self.config_entry.options.get(CABIN_TEMPERATURE_C)
+        value = local_options(self.config_entry, self.vin).get(CABIN_TEMPERATURE_C)
         return value if type(value) is int and value in CABIN_TEMPERATURES_C else None
 
     @property

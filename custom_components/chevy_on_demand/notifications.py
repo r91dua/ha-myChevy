@@ -29,13 +29,32 @@ def digest(value):
     return sha256(value.upper().encode()).hexdigest()
 
 
+def _extract(payload):
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).upper()
+    return text, {v for v in VIN.findall(text) if v[-4:].isdigit()}
+
+
+def delivery_vin(payload):
+    """Require one unambiguous identity before dispatching a shared delivery."""
+    try:
+        _, vins = _extract(payload)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if len(vins) != 1 or not isinstance(payload, dict):
+        return None
+    vin = vins.pop()
+    for section in (payload, payload.get("data"), payload.get("notification")):
+        if isinstance(section, dict) and "vin" in section and section["vin"] != vin:
+            return None
+    return vin
+
+
 def classify(payload, vehicle):
     """Only return fixed labels. Raw notification data may be sensitive."""
     try:
-        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).upper()
+        text, vins = _extract(payload)
     except (ValueError, TypeError, RecursionError):
         return "other", "unidentified"
-    vins = {v for v in VIN.findall(text) if v[-4:].isdigit()}
     match = "unidentified" if not vins else (
         "matched" if len(vins) == 1 and digest(vins.pop()) == vehicle else "other"
     )

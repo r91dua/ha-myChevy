@@ -48,5 +48,18 @@ def push_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return _private_store(hass, "push.", entry.entry_id)
 
 
-def history_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
-    return _private_store(hass, "notifications.", entry.entry_id)
+def vehicle_key(entry: ConfigEntry, vin: str) -> str:
+    """Reserve the original paths forever, even after removing the first car."""
+    vehicle = account_key(vin)
+    if vehicle == entry.data.get("storage_anchor", account_key(entry.data["vin"])):
+        return entry.entry_id
+    return f"{entry.entry_id}_{vehicle}"
+
+
+def enrollment_store(hass: HomeAssistant, entry: ConfigEntry, vin: str) -> Store:
+    return _private_store(hass, "alerts.", vehicle_key(entry, vin))
+
+
+def history_store(hass: HomeAssistant, entry: ConfigEntry, vin: str | None = None) -> Store:
+    key = entry.entry_id if vin is None else vehicle_key(entry, vin)
+    return _private_store(hass, "notifications.", key)

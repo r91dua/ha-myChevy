@@ -1,4 +1,4 @@
-"""Set up, migrate and tear down one Chevrolet config entry per vehicle."""
+"""Set up, migrate and tear down one Chevrolet config entry per GM account."""
 
 import asyncio
 import logging
@@ -7,16 +7,20 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .coordinator import CONF_POLL_INTERVAL, EV_REFRESH_STATUS, MANUAL_REFRESH_STATUS, OnDemandCoordinator
+from .garage import ADDED, REMOVED, registered_device, vehicles
 from .gm_auth import GMAuth
 from .http import AuthError
+from .notifications import digest
 from .push import CONF_PUSH, VERIFY_PUSH, belongs_to
 from .push_api import Notifications
 from .snapshot import Snapshot
-from .storage import DOMAIN, history_store, push_store, snapshot_store, token_store, valid_session
+from .storage import (
+    DOMAIN, enrollment_store, history_store, push_store, snapshot_store, token_store, valid_session, vehicle_key,
+)
 from .vehicle import DIRECT_COMMANDS, Command, VehicleClient
 
 __all__ = [
@@ -114,33 +118,94 @@ async def async_setup_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> boo
         subject=saved["subject"],
         save=save,
     )
-    coordinator = entry.runtime_data = OnDemandCoordinator(hass, entry, VehicleClient(auth))
-    await coordinator.async_restore_cache()
-    await coordinator.push.async_restore_history()
+    cars = vehicles(entry)
+    if removed := entry.data.get(REMOVED):
+        await _remove_vehicles(hass, entry, set(removed) - cars.keys())
+
+    # Keep the original coordinator as the entry point for existing installs.
+    # Only the account authorization and receiver are shared. Each client
+    # owns its vehicle session, command monitor, cache and polling timers.
+    garage = {
+        vin: OnDemandCoordinator(hass, entry, VehicleClient(auth), vehicle=car)
+        for vin, car in cars.items()
+    }
+    entry.runtime_data = garage[entry.data["vin"]]
+    for coordinator in garage.values():
+        coordinator.garage = garage
+        await coordinator.async_restore_cache()
+        await coordinator.push.async_restore_history()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     data = dict(entry.data)
     first = data.pop(INITIAL_READ_PENDING, False)
     verify = data.pop(VERIFY_PUSH, False)
-    if first or verify:
-        options = {CONF_PUSH: True, **entry.options}
+    added = data.pop(ADDED, [])
+    data.pop(REMOVED, None)
+    if data != entry.data:
+        options = {CONF_PUSH: True, **entry.options} if first or verify else dict(entry.options)
         hass.config_entries.async_update_entry(entry, data=data, options=options)
-    entry.async_on_unload(entry.add_update_listener(coordinator.async_apply_options))
-    if first:
-        await coordinator.async_refresh()
-    await coordinator.push.configure(verify=verify)
-    await coordinator.twin.configure()
-    entry.async_on_unload(coordinator.async_add_listener(coordinator.twin.measurements_changed))
+    for coordinator in garage.values():
+        entry.async_on_unload(entry.add_update_listener(coordinator.async_apply_options))
+        if first or coordinator.vin in added:
+            await coordinator.async_refresh()
+        await coordinator.twin.configure()
+        entry.async_on_unload(coordinator.async_add_listener(coordinator.twin.measurements_changed))
+    # All histories and event targets must be ready before the receiver starts.
+    for coordinator in reversed(garage.values()):
+        await coordinator.push.configure(verify=verify)
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> bool:
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    await entry.runtime_data.twin.stop()
-    entry.runtime_data.commands.cancel()
-    await entry.runtime_data.push.configure(stop=True)
-    await entry.runtime_data.push.history.async_close()
+    for car in entry.runtime_data.garage.values():
+        await car.twin.stop()
+        car.commands.cancel()
+        await car.push.configure(stop=True)
+        await car.push.history.async_close()
     return True
+
+
+async def _clear_vehicle_stores(hass, entry, vin, coordinator=None):
+    await history_store(hass, entry, vin).async_remove()
+    await enrollment_store(hass, entry, vin).async_remove()
+    if coordinator:
+        await coordinator.async_remove_cache()
+    else:
+        await snapshot_store(hass, vehicle_key(entry, vin)).async_remove()
+
+
+async def _remove_vehicles(hass, entry, removed):
+    """Finish a confirmed local removal after unloading the old platforms."""
+    receiver = push_store(hass, entry)
+    record = await receiver.async_load()
+    primary = entry.data["vin"]
+    if record and any(belongs_to(record, entry, vin) for vin in removed):
+        # Retain the existing registration. Replace only the VIN-specific
+        # enrollment with the promoted vehicle's own saved preferences.
+        store = enrollment_store(hass, entry, primary)
+        saved = await store.async_load() or {}
+        for key in ("preferences", "enrollment"):
+            record.pop(key, None)
+            if key in saved:
+                record[key] = saved[key]
+        record["vehicle"] = digest(primary)
+        await receiver.async_save(record)
+        await store.async_remove()
+
+    registry = er.async_get(hass)
+    devices = dr.async_get(hass)
+    for vin in removed:
+        await _clear_vehicle_stores(hass, entry, vin)
+        for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if entity.platform == DOMAIN and entity.unique_id.startswith(f"{vin}_"):
+                registry.async_remove(entity.entity_id)
+        device = registered_device(devices, entry, vin)
+        if device:
+            if hasattr(device, "config_entry_id") or device.config_entries == {entry.entry_id}:
+                devices.async_remove_device(device.id)
+            else:
+                devices.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> None:
@@ -176,8 +241,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> No
         else:
             await store.async_remove()
     await receiver.async_remove()
-    await history_store(hass, entry).async_remove()
-    if coordinator is not None:
-        await coordinator.async_remove_cache()
-    else:
-        await snapshot_store(hass, entry.entry_id).async_remove()
+    for vin in {*vehicles(entry), *entry.data.get(REMOVED, [])}:
+        car = coordinator.garage.get(vin) if coordinator else None
+        await _clear_vehicle_stores(hass, entry, vin, car)

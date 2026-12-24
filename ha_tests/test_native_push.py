@@ -1850,3 +1850,233 @@ async def test_diagnostic_upgrade_stays_read_only_across_reloads(hass, policy):
         assert net.lookup.await_count == 4
         net.reads.assert_awaited_once()
         await hass.config_entries.async_unload(entry.entry_id)
+
+
+SECOND = Vehicle("1GC00000000005678", "2025 Chevrolet Equinox EV", "Chevrolet", "Equinox EV", True)
+
+
+async def manage(hass, entry, selection, *, confirm=False):
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    flow_id = form["flow_id"]
+    listing = await options.async_configure(flow_id, {"next_step": "garage"})
+    assert listing["step_id"] == "vehicles"
+    result = await options.async_configure(flow_id, {"vehicles": selection})
+    if confirm:
+        assert result["step_id"] == "confirm_remove"
+        result = await options.async_configure(flow_id, {"confirm": True})
+    await hass.async_block_till_done()
+    return result
+
+
+def registered(hass, entry, vin):
+    return {
+        row.unique_id: (row.entity_id, row.id, row.device_id)
+        for row in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if row.unique_id.startswith(f"{vin}_")
+    }
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_multi_vehicle_upgrade_preserves_automation_targets_and_routes_by_vin(hass, capture):
+    with network() as net:
+        entry = await login(hass, poll_interval_minutes=1440, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        identity = entry.unique_id, entry.entry_id, entry.data["device_id"]
+        assert "additional_vehicles" not in entry.data
+        registry = er.async_get(hass)
+        battery = registry.async_get_entity_id("sensor", DOMAIN, f"{VIN}_battery")
+        renamed = "sensor.existing_automation_battery"
+        registry.async_update_entity(battery, new_entity_id=renamed)
+        await hass.async_block_till_done()
+        before = registered(hass, entry, VIN)
+        listener.callback({"data": {"vin": VIN}}, "first", None)
+        events = async_capture_events(hass, push.EVENT)
+        with patch.object(VehicleClient, "vehicles", AsyncMock(return_value=[SECOND, CAR])):
+            await manage(hass, entry, [SECOND.vin, VIN])
+        listener2 = await asyncio.wait_for(net.clients.get(), 2)
+        assert not listener.do_listen
+        net.google.assert_awaited_once()
+        net.register.assert_awaited_once()
+        assert (entry.unique_id, entry.entry_id, entry.data["device_id"]) == identity
+        assert entry.data["vin"] == VIN and len(entry.runtime_data.garage) == 2
+        assert registered(hass, entry, VIN) == before
+        other_ids = registered(hass, entry, SECOND.vin)
+        other_battery, _, other_device = other_ids[f"{SECOND.vin}_battery"]
+        assert other_device and other_device != before[f"{VIN}_battery"][2]
+        assert [call.args[0] for call in net.reads.await_args_list] == [VIN, SECOND.vin]
+        first = entry.runtime_data
+        second = first.garage[SECOND.vin]
+        assert first.client.auth is second.client.auth
+        assert first.push.connected and second.push.connected and second.push.task is None
+        assert first.update_interval == timedelta(days=1) and second.update_interval is None
+        assert len(first.push.history.records) == 1 and not second.push.history.records
+        now = dt_util.utcnow()
+        payload = ev_delivery({"vehicleId": "fixture-second", "soc": 83, "utc": int(now.timestamp() * 1000)}, vin=SECOND.vin)
+        listener2.callback(payload, "second", None)
+        listener2.callback(payload, "second", None)
+        listener2.callback({"data": {"vin": VIN, "other": SECOND.vin}}, "conflict", None)
+        listener2.callback({"data": {"vin": "1GC00000000007890"}}, "unselected", None)
+        listener2.callback({"data": {"notificationType": "completed"}}, "unknown", None)
+        await hass.async_block_till_done()
+        assert float(hass.states.get(renamed).state) == 65
+        assert float(hass.states.get(other_battery).state) == 83
+        assert len(events) == 1 and events[0].data["entity_id"] == second.push.entity_id
+        assert len(first.push.history.records) == len(second.push.history.records) == 1
+        assert ("payload" in second.push.history.records[0].public()) is capture
+        form = await hass.config_entries.options.async_init(entry.entry_id)
+        options = hass.config_entries.options
+        polling = await options.async_configure(form["flow_id"], {"next_step": SECOND.vin})
+        assert polling["step_id"] == "polling"
+        await options.async_configure(form["flow_id"], {
+            "poll_interval_minutes": 720, "digital_twin_enabled": True, "digital_twin_parked_minutes": 45,
+        })
+        await hass.async_block_till_done()
+        assert first.update_interval == timedelta(days=1) and not first.twin.intervals
+        assert second.update_interval == timedelta(hours=12) and second.twin.intervals["parked"] == 45
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await asyncio.wait_for(net.clients.get(), 2)
+        await hass.async_block_till_done()
+        assert registered(hass, entry, VIN) == before
+        assert float(hass.states.get(other_battery).state) == 83
+        assert len(entry.runtime_data.garage[SECOND.vin].push.history.records) == 1
+        assert net.reads.await_count == 2
+        with patch.object(VehicleClient, "vehicles", AsyncMock(return_value=[CAR, SECOND])):
+            await manage(hass, entry, [VIN], confirm=True)
+        await asyncio.wait_for(net.clients.get(), 2)
+        assert registered(hass, entry, VIN) == before
+        assert not registered(hass, entry, SECOND.vin)
+        assert await second.push.history.store.async_load() is None
+        assert await second._snapshot_store.async_load() is None
+        assert not second.twin.intervals
+        net.unregister.assert_not_called()
+        await hass.config_entries.async_remove(entry.entry_id)
+        net.unregister.assert_awaited_once()
+
+
+async def test_multiple_vehicle_setup_command_and_primary_removal(hass):
+    with (
+        network(expected_commands=1) as net,
+        patch.object(VehicleClient, "vehicles", AsyncMock(return_value=[CAR, SECOND])),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport({Command.LOCK: "eligible"}))),
+    ):
+        net.commands.return_value = CommandReceipt(CommandStatus.COMPLETED)
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+        flow_id = flow["flow_id"]
+        await hass.config_entries.flow.async_configure(flow_id, {"redirect": "fixture"})
+        for invalid in ([], [VIN, VIN]):
+            form = await hass.config_entries.flow.async_configure(flow_id, {"vin": invalid})
+            assert form["errors"]["base"] == "invalid_vehicle"
+        result = await hass.config_entries.flow.async_configure(flow_id, {"vin": [VIN, SECOND.vin]})
+        await hass.async_block_till_done()
+        entry = result["result"]
+        await asyncio.wait_for(net.clients.get(), 2)
+        first = entry.runtime_data
+        second = first.garage[SECOND.vin]
+        before = registered(hass, entry, SECOND.vin)
+        button = before[f"{SECOND.vin}_command_lock"][0]
+        await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
+        net.commands.assert_awaited_once_with(SECOND.vin, Command.LOCK, None)
+        assert first.command_result is None and second.command_result
+        assert first.push.connected and second.push.connected
+        await manage(hass, entry, [SECOND.vin], confirm=True)
+        await asyncio.wait_for(net.clients.get(), 2)
+        assert entry.runtime_data.vin == SECOND.vin
+        assert await first._snapshot_store.async_load() is None
+        assert await second._snapshot_store.async_load()
+        assert registered(hass, entry, SECOND.vin) == before
+        assert not registered(hass, entry, VIN)
+        net.register.assert_awaited_once()
+        net.unregister.assert_not_called()
+        await hass.config_entries.async_remove(entry.entry_id)
+        net.unregister.assert_awaited_once()
+
+
+async def test_manage_garage_outage_and_cancel_never_remove_devices(hass):
+    with network():
+        entry = await login(hass, push_enabled=False)
+        initial = registered(hass, entry, VIN)
+        options = hass.config_entries.options
+        with patch.object(VehicleClient, "vehicles", AsyncMock(side_effect=CloudError(status=503))):
+            form = await options.async_init(entry.entry_id)
+            result = await options.async_configure(form["flow_id"], {"next_step": "garage"})
+            assert result["reason"] == "garage_unavailable"
+        with patch.object(VehicleClient, "vehicles", AsyncMock(return_value=[SECOND])):
+            result = await manage(hass, entry, [SECOND.vin])
+            assert result["step_id"] == "confirm_remove"
+            form = await options.async_configure(result["flow_id"], {"confirm": False})
+            assert form["step_id"] == "vehicles"
+            options.async_abort(form["flow_id"])
+        assert registered(hass, entry, VIN) == initial
+        assert list(entry.runtime_data.garage) == [VIN]
+        await hass.config_entries.async_remove(entry.entry_id)
+
+
+async def test_mixed_garage_restricts_discovery_and_ev_controls(hass):
+    discover = VehicleClient.vehicles
+    gas = Vehicle(SECOND.vin, "Fixture gas vehicle", "Chevrolet", "Fixture", False)
+    with network() as net:
+        entry = await login(hass, push_enabled=False)
+        owner = entry.runtime_data
+        # Exercise the real GM garage filter with synthetic account grants.
+        owner.client.auth.authorized_vins = [VIN, gas.vin]
+        other = "1GC00000000008910"
+        records = {"vehicles": [
+            {"vin": VIN, "isElectric": True},
+            {"vin": gas.vin, "isElectric": False},
+            {"vin": other, "isElectric": True},
+        ]}
+        with (
+            patch.object(VehicleClient, "vehicles", discover),
+            patch("custom_components.chevy_on_demand.vehicle.request_json", AsyncMock(return_value=records)),
+        ):
+            options = hass.config_entries.options
+            flow = await options.async_init(entry.entry_id)
+            form = await options.async_configure(flow["flow_id"], {"next_step": "garage"})
+            selector = form["data_schema"].schema["vehicles"]
+            assert {row["value"] for row in selector.config["options"]} == {VIN, gas.vin}
+            await options.async_configure(flow["flow_id"], {"vehicles": [VIN, gas.vin]})
+            await hass.async_block_till_done()
+        garage = entry.runtime_data.garage
+        extra = registered(hass, entry, gas.vin)
+        assert f"{gas.vin}_fuel_level" in extra
+        assert f"{gas.vin}_battery" not in extra
+        assert f"{gas.vin}_refresh_ev_telemetry" not in extra
+        assert f"{gas.vin}_last_reported_location" not in extra
+        net.reads.assert_awaited_once_with(VIN)
+        garage[gas.vin].record_retry(CloudError(status=429))
+        assert garage[VIN].in_cooldown
+        assert other not in garage
+        net.google.assert_not_called()
+        await hass.config_entries.async_remove(entry.entry_id)
+
+
+async def test_multi_vehicle_cabin_target_is_local_and_survives_reload(hass):
+    with (
+        network(expected_commands=1) as net,
+        patch.object(VehicleClient, "vehicles", AsyncMock(return_value=[CAR, SECOND])),
+        patch.object(VehicleClient, "capabilities", AsyncMock(return_value=ControlSupport(
+            {Command.START: "eligible"}, {"remotePreConditionEvStart": "eligible"},
+        ))),
+    ):
+        net.commands.return_value = CommandReceipt(CommandStatus.COMPLETED)
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+        flow_id = flow["flow_id"]
+        await hass.config_entries.flow.async_configure(flow_id, {"redirect": "fixture"})
+        result = await hass.config_entries.flow.async_configure(flow_id, {
+            "vin": [VIN, SECOND.vin], "push_enabled": False, "temperature_unit": "°C",
+        })
+        await hass.async_block_till_done()
+        entry = result["result"]
+        select = registered(hass, entry, SECOND.vin)[f"{SECOND.vin}_start_climate_temperature"][0]
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": select, "option": "22 °C"}, blocking=True,
+        )
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.runtime_data.cabin_temperature_c is None
+        second = entry.runtime_data.garage[SECOND.vin]
+        assert second.cabin_temperature_c == 22
+        await second.async_send(Command.START)
+        net.commands.assert_awaited_once_with(SECOND.vin, Command.START, None, cabin_temperature_c=22)
+        await hass.config_entries.async_remove(entry.entry_id)

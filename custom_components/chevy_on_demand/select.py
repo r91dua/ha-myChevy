@@ -12,6 +12,7 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 
 from . import ChevyConfigEntry, OnDemandCoordinator
 from .controls import async_add_supported_controls
+from .garage import LOCAL_KEYS, local_options, with_local_options
 from .units import configured_unit
 from .vehicle import CABIN_TEMPERATURE_C, CABIN_TEMPERATURES_C, Command
 
@@ -27,7 +28,11 @@ CABIN_FAHRENHEIT = {
 async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    coordinator = entry.runtime_data
+    for coordinator in entry.runtime_data.garage.values():
+        _add_vehicle(hass, entry, coordinator, async_add_entities)
+
+
+def _add_vehicle(hass, entry, coordinator, async_add_entities):
     controls: list[SelectEntity] = [
         VehicleActions(coordinator, "liftgate", "Liftgate", {"Lock": Command.LOCK_TRUNK, "Unlock": Command.UNLOCK_TRUNK}),
         VehicleActions(coordinator, "horn_and_lights", "Horn and lights", {
@@ -41,7 +46,7 @@ async def async_setup_entry(
             coordinator.async_update_listeners()
 
         entry.async_on_unload(entry.add_update_listener(update_temperature_display))
-    async_add_supported_controls(entry, "select", async_add_entities, controls)
+    async_add_supported_controls(entry, coordinator, "select", async_add_entities, controls)
 
 
 class CabinTemperatureSetting(CoordinatorEntity[OnDemandCoordinator], SelectEntity):
@@ -75,7 +80,8 @@ class CabinTemperatureSetting(CoordinatorEntity[OnDemandCoordinator], SelectEnti
         return next((label for label, temp in self._temperature_choices.items() if temp == current), VEHICLE_DEFAULT)
 
     async def async_select_option(self, option: str) -> None:
-        options = dict(self.entry.options)
+        vin = self.coordinator.vin
+        options = {k: v for k, v in local_options(self.entry, vin).items() if k in LOCAL_KEYS}
         if option == VEHICLE_DEFAULT:
             options.pop(CABIN_TEMPERATURE_C, None)
         else:
@@ -83,7 +89,9 @@ class CabinTemperatureSetting(CoordinatorEntity[OnDemandCoordinator], SelectEnti
             if temperature is None:
                 raise HomeAssistantError("Choose a cabin temperature from the menu.")
             options[CABIN_TEMPERATURE_C] = temperature
-        self.hass.config_entries.async_update_entry(self.entry, options=options)
+        self.hass.config_entries.async_update_entry(
+            self.entry, options=with_local_options(self.entry, vin, self.entry.options, options)
+        )
         self.async_write_ha_state()
 
 

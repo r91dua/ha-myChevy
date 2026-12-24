@@ -5,7 +5,8 @@ from homeassistant.const import EntityCategory
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([PushConnection(entry.runtime_data)])
+    for coordinator in entry.runtime_data.garage.values():
+        async_add_entities([PushConnection(coordinator)])
 
 
 class PushConnection(BinarySensorEntity):

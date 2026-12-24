@@ -2,6 +2,14 @@
 
 Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand). Each configured vehicle has an `OnDemandCoordinator`, a `VehicleClient`, a `PushManager` and a `CommandManager`. The entities read the same `Snapshot`. See [Decisions](DECISIONS.md) for the reasons behind the behavior and [AGENTS.md](AGENTS.md) for the change checklist.
 
+## Account and vehicle boundaries
+
+One config entry owns one verified GM account. `garage.py` interprets older entries as a one-car garage. The first coordinator remains `entry.runtime_data` and exposes all selected coordinators through `garage`, keyed by VIN. The six platforms iterate that mapping. A single `GMAuth` serializes renewal. Each client has independent GM One sessions. Every coordinator observes the longest active account cooldown.
+
+The first push manager owns the only FCM listener. It mirrors connectivity and serializes notification enrollment across the selected vehicles. Other managers persist separate enrollment summaries without credentials. In managed garages `delivery_vin` selects a single recipient before history capture, deduplication, event publication or command correlation. The normal vehicle checks still run on that delivery.
+
+Changing membership commits the new selection and any pending additions or confirmed removals together. The reload performs local cleanup before forwarding platforms, restores each cache, and does one initial read per addition. The original storage anchor keeps old paths from being reused by another VIN. When removing the first car, the next car keeps its own cache and inherits the existing receiver with its own preference summary.
+
 ## Setup and data ownership
 
 | Responsibility | Where to look |
@@ -14,7 +22,7 @@ Start in [custom_components/chevy_on_demand](custom_components/chevy_on_demand).
 | GM One session expiry, header updates and vehicle architecture validation | `ev_session.py`, `VehicleClient._ev_session` and `VehicleClient._accept_ev_header` |
 | Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
-| Cached Digital Twin reads | `twin_poll.py` owns the per-entry timer, mode and backoff. `VehicleClient.digital_twin` submits the query in `digital_twin.py`. The parser returns only validated, dated entity values. |
+| Cached Digital Twin reads | `twin_poll.py` owns the per-vehicle timer, mode and backoff. `VehicleClient.digital_twin` submits the query in `digital_twin.py`. The parser returns only validated, dated entity values. |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
 | Comparing requested battery targets and active charging with fresh measurements | `charge_check.py`, shown on Last remote command by `sensor.py` |
 | GM notification contact matching, single-category transport and one-time enrollment | `notification_preferences.py`, `push_api.py` and `enrollment.py` |

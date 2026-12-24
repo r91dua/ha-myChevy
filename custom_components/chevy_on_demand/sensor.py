@@ -150,7 +150,11 @@ DIAGNOSTIC_GROUP_NAMES = {
 async def async_setup_entry(
     hass: HomeAssistant, entry: ChevyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    coordinator = entry.runtime_data
+    for coordinator in entry.runtime_data.garage.values():
+        _add_vehicle(hass, entry, coordinator, async_add_entities)
+
+
+def _add_vehicle(hass, entry, coordinator, async_add_entities):
     async_add_entities([
         NotificationHistorySensor(coordinator), NotificationPreferencesSensor(coordinator),
         VehicleDetailsSensor(coordinator),

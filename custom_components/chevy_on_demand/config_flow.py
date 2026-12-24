@@ -24,6 +24,10 @@ from homeassistant.helpers.selector import (
 )
 
 from . import CONFIG_ENTRY_MINOR_VERSION, CONF_POLL_INTERVAL, DOMAIN, INITIAL_READ_PENDING
+from .garage import (
+    LOCAL_KEYS, POLL_KEYS, SETTINGS, change_selection, garage_data, local_options,
+    used_elsewhere, vehicles, with_local_options,
+)
 from .gm_auth import BrowserAttempt, GMAuth
 from .http import AuthError, CloudError
 from .payload import CONF_SAVE_PAYLOADS
@@ -74,6 +78,19 @@ def settings_fields(options: Mapping[str, Any], *, new=False) -> dict:
             for key, units in UNIT_PREFERENCES.values()
         },
     }
+
+
+def vehicle_label(car):
+    suffix = car.vin[-6:]
+    return car.name if car.name.endswith(suffix) else f"{car.name} · {suffix}"
+
+
+def choices(cars):
+    return [SelectOptionDict(value=car.vin, label=vehicle_label(car)) for car in cars]
+
+
+def valid_selection(vins, available):
+    return bool(vins) and len(vins) == len(set(vins)) and set(vins) <= available.keys()
 
 
 class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -169,13 +186,17 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._vehicles = {vehicle.vin: vehicle for vehicle in records}
         if self.source == config_entries.SOURCE_REAUTH:
             entry = self._get_reauth_entry()
-            if entry.data["vin"] not in self._vehicles:
+            if not vehicles(entry).keys() & self._vehicles.keys():
                 return self.async_abort(reason="wrong_account")
             try:
                 await self._save()
             except OSError:
                 return self._retry_form("cannot_save")
             return self.async_update_reload_and_abort(entry, data_updates={VERIFY_PUSH: True})
+        for vin in used_elsewhere(self.hass):
+            self._vehicles.pop(vin, None)
+        if not self._vehicles:
+            return self.async_abort(reason="vehicles_configured")
         return await self.async_step_vehicle()
 
     @callback
@@ -202,9 +223,10 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_vehicle(self, user_input: dict[str, Any] | None = None):
         errors = {}
         if user_input is not None:
-            vehicle = self._vehicles.get(user_input["vin"])
+            vin = user_input["vin"]
+            selected = [vin] if isinstance(vin, str) else vin
             errors = _validate_intervals(user_input)
-            if vehicle is None:
+            if not valid_selection(selected, self._vehicles) or used_elsewhere(self.hass).intersection(selected):
                 errors["base"] = "invalid_vehicle"
             elif not errors:
                 try:
@@ -214,26 +236,28 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     assert self._client is not None
                     options = {key: value for key, value in user_input.items() if key != "vin"}
+                    cars = [self._vehicles[key] for key in selected]
+                    # These are explicit setup choices. Later additions start on demand.
+                    if len(cars) > 1:
+                        options[SETTINGS] = {
+                            car.vin: {k: v for k, v in options.items() if k in POLL_KEYS}
+                            for car in cars[1:]
+                        }
                     return self.async_create_entry(
-                        title=vehicle.name,
+                        title=cars[0].name,
                         data={
-                            "vin": vehicle.vin,
-                            "make": vehicle.make,
-                            "model": vehicle.model,
-                            "is_electric": vehicle.is_electric,
+                            **garage_data(cars),
                             "device_id": self._client.auth.device_id,
                             INITIAL_READ_PENDING: True,
                         },
                         options=options,
                     )
-        options = [
-            SelectOptionDict(value=vehicle.vin, label=f"{vehicle.name} · {vehicle.vin[-6:]}")
-            for vehicle in self._vehicles.values()
-        ]
         return self.async_show_form(
             step_id="vehicle",
             data_schema=vol.Schema({
-                vol.Required("vin"): SelectSelector(SelectSelectorConfig(options=options)),
+                vol.Required("vin"): SelectSelector(SelectSelectorConfig(
+                    options=choices(self._vehicles.values()), multiple=len(self._vehicles) > 1,
+                )),
                 **settings_fields(user_input or {}, new=True),
             }),
             errors=errors or None,
@@ -241,12 +265,131 @@ class ChevyOnDemandConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class ChevyOnDemandOptionsFlow(config_entries.OptionsFlow):
-    async def async_step_init(self, user_input: dict[str, Any] | None = None):
-        options = {**self.config_entry.options, **(user_input or {})}
-        errors = None
+    """Only discover vehicles on explicit request. Ordinary edits work offline."""
+
+    async def async_step_init(self, user_input=None):
+        entry = self.config_entry
+        cars = vehicles(entry)
+        fields = settings_fields(entry.options)
+        actions = [SelectOptionDict(value="save", label="Save settings"),
+                   SelectOptionDict(value="garage", label="Manage vehicles")]
+        for car in list(cars.values())[1:]:
+            actions.append(SelectOptionDict(value=car.vin, label=f"Polling · {vehicle_label(car)}"))
+        fields[vol.Required("next_step", default="save")] = SelectSelector(SelectSelectorConfig(options=actions))
+        errors = {}
         if user_input is not None:
-            errors = _validate_intervals(options)
+            action = user_input.pop("next_step", "save")
+            errors = _validate_intervals(user_input)
+            self._changes = user_input
+            self._membership = tuple(cars)
             if not errors:
-                async_apply_unit_options(self.hass, self.config_entry, options)
-                return self.async_create_entry(title="", data=options)
-        return self.async_show_form(step_id="init", data_schema=vol.Schema(settings_fields(options)), errors=errors)
+                if action == "save":
+                    return self._finish()
+                if action == "garage":
+                    return await self._discover(cars)
+                self._target = action
+                return await self.async_step_polling()
+        return self.async_show_form(
+            step_id="init", data_schema=vol.Schema(fields), errors=errors or None,
+            description_placeholders={"vehicle": vehicle_label(cars[entry.data["vin"]])},
+        )
+
+    async def async_step_polling(self, user_input=None):
+        current = local_options(self.config_entry, self._target)
+        errors = {}
+        if user_input is not None:
+            errors = _validate_intervals(user_input)
+            if not errors:
+                return self._finish(polling=user_input)
+        car = vehicles(self.config_entry)[self._target]
+        return self.async_show_form(
+            step_id="polling",
+            data_schema=vol.Schema({k: v for k, v in settings_fields(current).items() if k.schema in POLL_KEYS}),
+            description_placeholders={"vehicle": vehicle_label(car)},
+            errors=errors or None,
+        )
+
+    async def _discover(self, current):
+        entry = self.config_entry
+        if not hasattr(entry, "runtime_data"):
+            return self.async_abort(reason="garage_unavailable")
+        owner = entry.runtime_data
+        try:
+            async with owner.request_lock:
+                if owner.in_cooldown:
+                    return self.async_abort(reason="garage_unavailable")
+                records = await owner.client.vehicles()
+        except AuthError:
+            entry.async_start_reauth_if_available(self.hass)
+            return self.async_abort(reason="garage_unavailable")
+        except CloudError as err:
+            owner.record_retry(err)
+            return self.async_abort(reason="garage_unavailable")
+        except OSError:
+            return self.async_abort(reason="garage_unavailable")
+
+        # Keep existing selections even on a partial garage response. Only
+        # add vehicles from the intersection of GM garage and token grants.
+        blocked = used_elsewhere(self.hass, entry)
+        self._current = current
+        self._available = dict(current)
+        for car in records:
+            if car.vin not in blocked:
+                self._available.setdefault(car.vin, car)
+        return await self.async_step_vehicles()
+
+    async def async_step_vehicles(self, user_input=None):
+        errors = {}
+        if user_input is not None:
+            vins = user_input["vehicles"]
+            if not valid_selection(vins, self._available):
+                errors["base"] = "invalid_vehicle"
+            else:
+                # The UI may reorder the list. Never move a retained primary.
+                self._selected = [car for vin, car in self._available.items() if vin in vins]
+                self._removed = [car for vin, car in self._current.items() if vin not in vins]
+                if self._removed:
+                    return await self.async_step_confirm_remove()
+                return self._finish(selected=self._selected)
+        return self.async_show_form(
+            step_id="vehicles", data_schema=vol.Schema({
+                vol.Required("vehicles", default=list(self._current)): SelectSelector(
+                    SelectSelectorConfig(options=choices(self._available.values()), multiple=True)
+                ),
+            }), errors=errors or None,
+        )
+
+    async def async_step_confirm_remove(self, user_input=None):
+        if user_input is not None:
+            if user_input["confirm"]:
+                return self._finish(selected=self._selected)
+            return await self.async_step_vehicles()
+        return self.async_show_form(
+            step_id="confirm_remove", data_schema=vol.Schema({vol.Required("confirm", default=False): bool}),
+            description_placeholders={"vehicles": ", ".join(
+                vehicle_label(car) for car in self._removed
+            )},
+        )
+
+    def _finish(self, *, selected=None, polling=None):
+        entry = self.config_entry
+        if self._membership != tuple(vehicles(entry)):
+            return self.async_abort(reason="garage_changed")
+        options = {**entry.options, **self._changes}
+        if polling is not None:
+            current = local_options(entry, self._target)
+            values = {k: v for k, v in current.items() if k in LOCAL_KEYS}
+            options = with_local_options(entry, self._target, options, {**values, **polling})
+        if selected and selected != list(self._current.values()):
+            added = {car.vin for car in selected} - self._current.keys()
+            if added & used_elsewhere(self.hass, entry):
+                return self.async_abort(reason="garage_changed")
+            data, options = change_selection(entry, selected, options)
+            async_apply_unit_options(self.hass, entry, options)
+            self.hass.config_entries.async_update_entry(
+                entry, data=data, title=selected[0].name, options=options,
+            )
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        else:
+            async_apply_unit_options(self.hass, entry, options)
+        return self.async_create_entry(title="", data=options)
