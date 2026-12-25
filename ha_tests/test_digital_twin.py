@@ -315,3 +315,104 @@ async def test_independent_full_refresh_and_unchanged_query(hass, vehicle):
         assert "battery" not in owner.data.twin and owner.data.metrics.battery == 70
         assert owner.data.twin["ignition"].value == "off"
         assert read.await_count == 2
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_http_refresh_then_duplicate_push_preserves_odometer(hass, vehicle, capture):
+    """A successful HTTP refresh may arrive before the matching Firebase delivery."""
+    entry, read, refresh = vehicle
+    await configure(hass, entry, save_notification_payloads=capture)
+    coordinator = entry.runtime_data
+    now = dt_util.utcnow()
+    morning = (now - timedelta(hours=4)).isoformat()
+    snapshot = Snapshot(fetched_at={"health": morning})
+    snapshot.health.readings["odometer"] = 110
+    coordinator.async_set_updated_data(snapshot)
+    read.return_value = response(now - timedelta(minutes=30))
+    await tick(hass, 3)
+
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_odometer")
+    before = hass.states.get(entity_id)
+    assert before.attributes["source"] == "digital_twin"
+    record = {"utc": now.timestamp(), "odo": 123, "soc": 55}
+    refresh.return_value = Metrics.from_record(record)
+    await coordinator.async_refresh_ev_now()
+    after = hass.states.get(entity_id)
+    assert after.state == before.state
+    assert after.attributes["fetched_at"] == coordinator.data.fetched_at["charging"]
+    assert not after.attributes["cached"]
+    assert await coordinator.async_apply_ev_push(record, now.isoformat()) == "duplicate"
+    assert hass.states.get(entity_id).state == before.state
+    refresh.assert_awaited_once()
+    read.assert_awaited_once()
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    restored = hass.states.get(entity_id)
+    assert restored.state == before.state
+    assert restored.attributes["fetched_at"] == after.attributes["fetched_at"]
+    assert restored.attributes["cached"]
+
+
+def test_higher_trip_odometer_survives_stale_direct_data_and_restart():
+    now = dt_util.utcnow()
+    earlier = now - timedelta(hours=1)
+    readings, _ = parse_response(response(earlier), VIN, now.timestamp())
+    snap = Snapshot()
+    snap.merge_twin(readings)
+    snap.metrics = Metrics.from_record({"odo": 120, "utc": now.timestamp()})
+    snap.health.readings["odometer"] = 121
+    snap.fetched_at.update(charging=now.isoformat(), health=now.isoformat())
+    snap.merge_twin({})
+    assert snap.twin["odometer"].value == 123
+    restored = Snapshot.from_cache(snap.as_cache(), include_ev=True)
+    assert restored.twin["odometer"].value == 123
+    assert restored.twin["odometer"].cached
+    lower_trip = response(now)
+    trip = lower_trip["data"]["vehicle"]["driveSessions"]["driveSessionHistory"]["reports"][0]["data"]
+    trip["driveEndOdometer"]["value"] = 122
+    newer, _ = parse_response(lower_trip, VIN, now.timestamp())
+    assert "odometer" not in restored.merge_twin(newer)
+    assert restored.twin["odometer"].value == 123
+    restored.health.readings["odometer"] = 124
+    restored.merge_twin({})
+    assert "odometer" not in restored.twin
+    assert restored.ev_odometer() is None
+
+
+def test_odometer_ties_use_field_clocks_and_preserve_zero():
+    now = dt_util.utcnow()
+    old = now - timedelta(hours=1)
+    snap = Snapshot(metrics=Metrics.from_record({"odo": 0, "utc": old.timestamp()}))
+    assert snap.ev_odometer() == 0
+    snap.health.readings["odometer"] = 0
+    snap.polled_health["odometer"] = now.isoformat()
+    assert snap.ev_odometer() is None
+    snap.health.fields["ODOMETER/ODO_READ"] = {"cts": (old - timedelta(minutes=1)).isoformat()}
+    assert snap.ev_odometer() == 0
+    snap.ev_times["odometer"] = (old - timedelta(minutes=2)).timestamp()
+    assert snap.ev_odometer() is None
+    snap.health.readings["odometer"] = 1
+    snap.metrics = Metrics.from_record({"odo": 0, "utc": now.timestamp()})
+    snap.ev_times.clear()
+    assert snap.ev_odometer() is None
+
+
+async def test_odometer_health_ahead_of_push_and_status_poll(hass, vehicle):
+    entry, _, _ = vehicle
+    coordinator = entry.runtime_data
+    now = dt_util.utcnow()
+    snapshot = Snapshot(fetched_at={"health": now.isoformat()})
+    snapshot.health.readings["odometer"] = 250
+    snapshot.polled_health["odometer"] = now.isoformat()
+    coordinator.async_set_updated_data(snapshot)
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_odometer")
+    initial = hass.states.get(entity_id)
+    assert initial.attributes["source"] == "status_poll"
+
+    later = now + timedelta(seconds=1)
+    record = {"odo": 249, "utc": later.timestamp(), "soc": 45}
+    assert await coordinator.async_apply_ev_push(record, later.isoformat()) == "applied"
+    current = hass.states.get(entity_id)
+    assert current.state == initial.state
+    assert current.attributes["source"] == "status_poll"
+    assert current.attributes["fetched_at"] == initial.attributes["fetched_at"]

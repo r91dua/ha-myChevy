@@ -49,7 +49,7 @@ Change options under **Settings → Devices & services → Chevrolet On Demand �
 
 ### Add another vehicle to an existing account
 
-1. Install 0.6.0 and restart Home Assistant. Keep the current entry. There is no need to sign in again if your session is valid. Your existing device, entity IDs, options and saved data stay in place.
+1. Install 0.6.0 or later and restart Home Assistant. Keep the current entry. There is no need to sign in again if your session is valid. Your existing device, entity IDs, options and saved data stay in place.
 2. Go to **Settings → Devices & services → Chevrolet On Demand → Configure**. Under **After saving**, choose **Manage vehicles** and submit. This reads your GM garage. Only vehicles listed by GM and authorized for this session can be added. Each VIN can belong to one configured account.
 3. Leave your current vehicle checked. Select the additional vehicles and submit. The integration reloads, so wait for pending commands to finish first. New vehicles get one initial read. Scheduled full reads and Digital Twin polling start off for later additions.
 4. Check each device and its battery or fuel readings before using remote controls. For a second car, go back to **Configure → After saving** and choose its **Polling** option. The first vehicle’s schedule is on the main form. Each vehicle adds its own API traffic.
@@ -70,6 +70,10 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 - **Read vehicle data** fetches GM's stored readings, health and command eligibility. **Refresh EV telemetry** explicitly requests a newer EV snapshot from the vehicle. Health and eligibility keep their previous values until the next normal read.
 - **Full vehicle data interval** controls scheduled stored-data reads. Zero disables that schedule. Use 1440 minutes for a daily read. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
 - **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Turn this off if you want to avoid these reads. EV telemetry in a command response is handled separately.
+
+### Odometer fix in 0.6.1
+
+After updating, restart Home Assistant and keep your existing entry. An EV refresh that completes before its matching Firebase response can now update **Odometer** directly. When GM sources disagree, the integration compares cumulative distances in kilometres and uses measurement times to break ties. The sensor keeps the winning reading’s metadata. This change applies to the current reading and restored data. It does not rewrite Recorder history or affect Trip A.
 
 ### Optional Digital Twin polling in 0.5.29
 
@@ -141,6 +145,8 @@ An unfamiliar value appears as `unknown`. Only recognized labels survive with ca
 To test, press **Refresh EV telemetry** once and look for a new `source: firebase` entry with `event_code: EV_COMMAND_RESPONSE`. After a normal drive, check for an additional entry such as `route_to: TripHistoryDetails`. Trip, theft, boundary, software update and other app labels have simulated coverage only. A message can still have `kind: other`. Check `vehicle_match` before interpreting it.
 
 These labels describe incoming messages only. They add no subscriptions, notification preference edits, polling, command confirmations or changes to the `chevy_push_received` event. GM determines which alerts reach each receiver.
+
+**Boundary alerts.** HA can recognize an incoming `BOUNDARY_ALERT` label. The myChevrolet app manages recipients separately for each saved boundary and vehicle. The observed app flow sends a shared list of devices and contacts. HA does not create boundaries or edit these lists. A boundary crossing alone does not establish ignition state.
 
 ### Automatic notification enrollment
 

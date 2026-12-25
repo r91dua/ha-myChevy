@@ -121,16 +121,17 @@ EV_NUMERIC_SENSORS = {
 }
 
 
-def _event_reading(snapshot, key: str) -> float | None:
-    """Prefer fresher EV readings for sensors also supplied by vehicle health."""
+def _preferred_ev_reading(snapshot, key: str) -> float | None:
+    """Select the same source for the displayed value and its attributes."""
+    if key == "odometer":
+        # The HTTP reply can win the race with push and has no event label.
+        return snapshot.ev_odometer()
     if not snapshot.ev_source or not snapshot.metrics:
         return None
     if (key in snapshot.polled_health and snapshot.polled_health[key] >= snapshot.fetched_at.get("charging", "")):
         return None
     if snapshot.fetched_at.get("health", "") > snapshot.fetched_at.get("charging", ""):
         return None
-    if key == "odometer":
-        return snapshot.metrics.odometer
     if key == "lifetime_energy_used":
         return number(snapshot.metrics.extra.get("lifekwh"))
     return None
@@ -388,8 +389,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             return len(snapshot.metrics.extra) if snapshot.metrics else None
         if reading := snapshot.twin.get(key):
             return reading.value
-        if (pushed := _event_reading(snapshot, key)) is not None:
-            return pushed
+        if (ev_value := _preferred_ev_reading(snapshot, key)) is not None:
+            return ev_value
         if key in snapshot.health.readings:
             return snapshot.health.readings[key]
         if snapshot.metrics and key in EV_NUMERIC_SENSORS:
@@ -451,7 +452,7 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             }
         if reading := snapshot.twin.get(key):
             return reading.attributes()
-        if _event_reading(snapshot, key) is not None:
+        if _preferred_ev_reading(snapshot, key) is not None:
             return snapshot.freshness("charging")
         if key in snapshot.polled_health:
             return {"source": "status_poll", "fetched_at": snapshot.polled_health[key],

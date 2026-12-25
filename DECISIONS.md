@@ -179,3 +179,11 @@ Keep one account key, refresh-token owner, browser login and receiver registrati
 Use independent clients, controls, caches, histories, EV sessions and timers. Apply the longest current cooldown across the account. Initial setup applies the chosen polling settings to each selected vehicle. Later additions start on demand. Bind additional polling and cabin defaults to VIN so changing order cannot move a setting to another vehicle.
 
 Choose one destination before processing a shared push. Skip unidentified, conflicting and unselected messages in a managed garage, including after downsizing. Keep the legacy capture behavior for unchanged single-vehicle entries. Preserve the event schema and identify the vehicle by its push entity. The account ID alone cannot distinguish vehicles. Verify the upgrade, a renamed entity, routing with capture on and off, reload, primary removal and isolation with synthetic garages before releasing.
+
+## 0.6.1 — Keep the odometer consistent across GM sources
+
+On the test Equinox an HTTP refresh supplied the same cumulative distance as the last Digital Twin trip. Removing the superseded trip exposed an older health value because the HTTP result lacked a push label. The later Firebase copy correctly counted as a duplicate. The regression and fix were tested with synthetic fixtures.
+
+Compare current EV and health distances regardless of delivery method. Use their field clocks to break ties. Retain a higher trip-end reading when direct sources lag, including after reload. Use the same source for the displayed distance and metadata. Apply these rules only to cumulative distance. Do not add a persisted lifetime maximum or replay old notifications.
+
+The myChevrolet 8.24.0 boundary alert flow reads saved areas and per-vehicle notification settings. Its device toggle preserves contact IDs, filters out the current device and adds it back when enabled, then submits the whole recipient list. A concurrent phone edit could be lost. No isolated add-device operation was confirmed. Keep boundary membership read-only and separate from general preference enrollment. Existing Firebase label handling does not prove delivery.

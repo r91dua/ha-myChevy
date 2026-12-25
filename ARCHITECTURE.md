@@ -65,4 +65,6 @@ Use [the fixtures](ha_tests) to exercise the entity and reload path. `test_nativ
 
 The timer shares the coordinator's outbound request lock and cooldown. While HTTP is in flight, Firebase can still publish. Under the snapshot lock, `Snapshot.merge_twin` compares each sample with the current EV, GPS and diagnostic clocks. A partial EV reply advances only the supplied fields in `ev_times`. A newer direct reading removes its corresponding twin value. The tracker and sensors display the winning samples. EV details and vehicle diagnostics keep their source-specific data.
 
+For the cumulative odometer, `Snapshot.ev_odometer` selects between EV and vehicle health data. Both the sensor value and its freshness attributes use that decision. `Snapshot._merge_trip_odometer` retains a higher trip-end value through a stale direct read and cache restoration. Other fields keep their own timestamp rules.
+
 The timer calls `async_update_listeners` without rescheduling full reads. It is stopped on disable and unload. The private snapshot accepts older files without the new optional keys. Test scheduler, parser, cache and UI behavior with `ha_tests/test_digital_twin.py`.

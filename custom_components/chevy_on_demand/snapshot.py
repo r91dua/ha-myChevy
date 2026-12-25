@@ -48,39 +48,74 @@ class Snapshot:
                 if name in fields:
                     self.ev_times[key] = stamp
 
-    def _base_time(self, key: str) -> float:
-        """Compare each cached sample with the same measurement from other sources."""
-        latest = 0.0
-        if self.metrics:
-            extra = self.metrics.extra
-            fallback = reported_time(extra) or timestamp(self.fetched_at.get("charging")) or 0
-            if key == "location" and self.metrics.location:
-                return timestamp(extra.get("gpsutc")) or fallback
-            if key in EV_KEYS and getattr(self.metrics, key) is not None:
-                latest = self.ev_times.get(key, fallback)
-        if key in HEALTH_KEYS and key in self.health.readings:
-            clocks = [
-                timestamp(row.get("cts")) or 0 for label, row in self.health.fields.items()
-                if label.rsplit("/", 1)[-1].upper().replace(" ", "_") == HEALTH_KEYS[key]
-            ]
-            fetched = self.polled_health.get(key, self.fetched_at.get("health"))
-            latest = max(latest, max(clocks, default=0) or timestamp(fetched) or 0)
-        return latest
+    def _ev_time(self, key: str) -> float:
+        if not self.metrics:
+            return 0
+        extra = self.metrics.extra
+        fallback = reported_time(extra) or timestamp(self.fetched_at.get("charging")) or 0
+        if key == "location" and self.metrics.location:
+            return timestamp(extra.get("gpsutc")) or fallback
+        if key in EV_KEYS and getattr(self.metrics, key) is not None:
+            return self.ev_times.get(key, fallback)
+        return 0
+
+    def _health_time(self, key: str) -> float:
+        if key not in HEALTH_KEYS or key not in self.health.readings:
+            return 0
+        clocks = [
+            timestamp(row.get("cts")) or 0 for label, row in self.health.fields.items()
+            if label.rsplit("/", 1)[-1].upper().replace(" ", "_") == HEALTH_KEYS[key]
+        ]
+        fetched = self.polled_health.get(key, self.fetched_at.get("health"))
+        return max(clocks, default=0) or timestamp(fetched) or 0
+
+    def ev_odometer(self) -> float | None:
+        """Return the winning EV distance, or None to use the health sensor."""
+        ev = self.metrics.odometer if self.metrics else None
+        health = self.health.readings.get("odometer")
+        if ev is None or health is None:
+            return ev
+        # Both readings are cumulative kilometres. A later fetch can still
+        # contain pre-trip diagnostics, so use clocks only for equal distances.
+        if (ev, self._ev_time("odometer")) > (health, self._health_time("odometer")):
+            return ev
+        return None
+
+    def _merge_trip_odometer(self, new: Reading | None) -> bool:
+        """Keep a higher trip-end distance until a direct reading catches up."""
+        key = "odometer"
+        distance = self.ev_odometer()
+        if distance is None:
+            distance = self.health.readings.get(key, 0)
+            reported = self._health_time(key)
+        else:
+            reported = self._ev_time(key)
+
+        previous = self.twin.get(key)
+        if previous and (previous.value, previous.reported) <= (distance, reported):
+            del self.twin[key]
+        if not new or new.reported <= reported or new.value < distance:
+            return False
+        if previous and (new.reported <= previous.reported or new.value < previous.value):
+            return False
+        self.twin[key] = new
+        return True
 
     def merge_twin(self, readings: dict[str, Reading]) -> list[str]:
         """Keep only winning samples. Prefer the direct source on equal clocks."""
         updated = []
-        odometer = max(self.health.readings.get("odometer", 0), (self.metrics.odometer or 0) if self.metrics else 0)
         for key in self.twin.keys() | readings.keys():
-            base_time = self._base_time(key)
+            if key == "odometer":
+                if self._merge_trip_odometer(readings.get(key)):
+                    updated.append(key)
+                continue
+            base_time = max(self._ev_time(key), self._health_time(key))
             previous = self.twin.get(key)
-            if previous and (previous.reported <= base_time or (key == "odometer" and previous.value < odometer)):
+            if previous and previous.reported <= base_time:
                 del self.twin[key]
             if (new := readings.get(key)) is None or new.reported <= base_time:
                 continue
             if previous and new.reported <= previous.reported:
-                continue
-            if key == "odometer" and new.value < max(odometer, previous.value if previous else 0):
                 continue
             self.twin[key] = new
             updated.append(key)
@@ -183,7 +218,8 @@ class Snapshot:
                     key: stamp for key, raw in times.items() if key in EV_KEYS
                     and (stamp := number(raw)) is not None and 946684800 <= stamp <= now + 300
                 }
-            snapshot.merge_twin(restore_readings(data.get("digital_twin"), now))
+            snapshot.twin = restore_readings(data.get("digital_twin"), now)
+            snapshot.merge_twin({})
         return snapshot if snapshot.cached_sources or snapshot.twin else None
 
 
