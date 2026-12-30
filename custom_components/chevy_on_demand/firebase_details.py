@@ -1,12 +1,13 @@
 """Fixed Firebase labels for the notification journal, independent of payload capture."""
 
 from .notification_preferences import CATEGORIES
-from .notifications import EV_TYPES
+from .notifications import CHARGE_CODES, EV_TYPES
 from .vehicle import CABIN_START_COMMAND, COMMAND_LABELS, COMMAND_NAMES
 
 # The Android client recognizes more codes than we have seen delivered to HA.
 # These are display labels only. They cannot confirm a command or trigger a read.
 _EVENT_CODES = {
+    *CHARGE_CODES,
     "EV_COMMAND_RESPONSE", "SUBS_NOTFN", "THEFT_ALARM", "BOUNDARY_ALERT",
     "RIB_SUCCESS_SILENT", "RIB_FAILURE_SILENT", "RIB_SUCCESS", "RIB_FAILURE",
     "UNRIB_SUCCESS_SILENT", "UNRIB_FAILURE_SILENT", "UNRIB_SUCCESS", "UNRIB_FAILURE",
@@ -32,7 +33,7 @@ _ACTIONS.add(CABIN_START_COMMAND)
 # Never infer trip enrollment from an app destination or inspect free text.
 _FIELDS = {
     "event_code": ("eventCode", _EVENT_CODES.union(CATEGORIES)),
-    "service_code": ("serviceCode", {"SILENT_PUSH", "BOUNDARY_ALERT", *CATEGORIES}),
+    "service_code": ("serviceCode", {"SILENT_PUSH", "BOUNDARY_ALERT", *CHARGE_CODES, *CATEGORIES}),
     "route_to": ("routeTo", _ROUTES),
     "message_type": ("type", _ACTIONS.union(CATEGORIES, EV_TYPES)),
     "notification_type": ("notificationType", EV_TYPES.union(CATEGORIES)),

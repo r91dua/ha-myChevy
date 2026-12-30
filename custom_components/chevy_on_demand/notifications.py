@@ -4,6 +4,11 @@ from hashlib import sha256
 import json
 import re
 
+CHARGE_CODES = {
+    "EV_CHARGE_START": "charging.started",
+    "EV_CHARGE_COMPLETE": "completed",
+}
+
 EV_TYPES = {
     "charging.started", "completed", "aborted", "plugin", "discharging", "pnc.failure",
     "public.session", "general.alert", "general.info", "general.news",
@@ -14,7 +19,7 @@ CHARGE = re.compile(r"\b(?:charg(?:e|ed|ing)|plug(?:ged)? in|unplugged)\b", re.I
 
 
 def notification_type(payload):
-    """Accept only known GM setting names in an explicit notificationType field."""
+    """Normalize known alert labels even when GM sends only a charge code."""
     if not isinstance(payload, dict):
         return None
     for section in (payload, payload.get("data"), payload.get("notification")):
@@ -22,7 +27,15 @@ def notification_type(payload):
             value = section.get("notificationType")
             if isinstance(value, str) and value.lower() in EV_TYPES:
                 return value.lower()
-    return None
+    # Never turn free text, an app route or conflicting codes into a named alert.
+    alerts = {
+        CHARGE_CODES[value]
+        for section in (payload.get("data"), payload, payload.get("notification"))
+        if isinstance(section, dict)
+        for key in ("eventCode", "serviceCode")
+        if isinstance(value := section.get(key), str) and value in CHARGE_CODES
+    }
+    return alerts.pop() if len(alerts) == 1 else None
 
 
 def digest(value):

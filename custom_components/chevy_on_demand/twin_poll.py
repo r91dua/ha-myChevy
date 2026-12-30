@@ -26,16 +26,13 @@ INTERVALS = {
 
 def driving_mode(snapshot) -> str:
     """Ignition is a proxy for driving. A connected plug alone does not mean charging."""
-    def state(key):
-        if snapshot is None:
-            return None
-        if reading := snapshot.twin.get(key):
-            return reading.value
-        return getattr(snapshot.metrics, key, None)
-
-    if state("ignition") == "on":
+    if snapshot is None:
+        return "parked"
+    if snapshot.ev_sample("ignition")[0] == "on":
         return "driving"
-    return "charging" if state("charge_state") == "charging" else "parked"
+    if snapshot.ev_sample("charge_state")[0] == "charging" and not snapshot.unplug_supersedes_charge():
+        return "charging"
+    return "parked"
 
 
 class TwinPoll:
@@ -44,6 +41,8 @@ class TwinPoll:
         self.intervals = {}
         self.mode = "parked"
         self.status = "disabled"
+        self.success_count = self.failure_count = 0
+        self.last_success = None
         self.attempt = self.next_poll = self._retry_at = None
         self._cancel = self._task = None
         self._failures = 0
@@ -53,6 +52,9 @@ class TwinPoll:
     def diagnostics(self):
         return {
             "digital_twin_status": self.status,
+            "digital_twin_success_count": self.success_count,
+            "digital_twin_failure_count": self.failure_count,
+            "digital_twin_last_success": self.last_success,
             "digital_twin_mode": self.mode if self.intervals else None,
             "digital_twin_interval_minutes": self.intervals.get(self.mode),
             "digital_twin_last_attempt": self.attempt.isoformat() if self.attempt else None,
@@ -140,18 +142,23 @@ class TwinPoll:
                     self.received = sorted(readings)
                     self.updated = await self.owner.async_apply_twin(readings)
                     self.status = "partial" if partial else "checked"
+                    self.last_success = dt_util.utcnow().isoformat()
+                    self.success_count += 1
                     self._failures = 0
                     self._retry_at = None
         except AuthError:
+            self.failure_count += 1
             self.status = "suspended"
             self.owner.config_entry.async_start_reauth_if_available(self.owner.hass)
         except CloudError as err:
+            self.failure_count += 1
             self.owner.record_retry(err)
             if err.status in (401, 403) or err.reason == "vehicle_not_authorized":
                 self.status = "suspended"
             else:
                 self._backoff("rate_limited" if err.status == 429 else "failed")
         except (OSError, HomeAssistantError):
+            self.failure_count += 1
             self._backoff("failed")
         finally:
             self._task = None

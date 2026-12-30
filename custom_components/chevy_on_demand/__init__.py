@@ -19,7 +19,8 @@ from .push import CONF_PUSH, VERIFY_PUSH, belongs_to
 from .push_api import Notifications
 from .snapshot import Snapshot
 from .storage import (
-    DOMAIN, enrollment_store, history_store, push_store, snapshot_store, token_store, valid_session, vehicle_key,
+    DOMAIN, enrollment_store, history_store, push_store, schedule_store, snapshot_store,
+    token_store, valid_session, vehicle_key,
 )
 from .vehicle import DIRECT_COMMANDS, Command, VehicleClient
 
@@ -167,6 +168,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ChevyConfigEntry) -> bo
 
 
 async def _clear_vehicle_stores(hass, entry, vin, coordinator=None):
+    await schedule_store(hass, vehicle_key(entry, vin)).async_remove()
     await history_store(hass, entry, vin).async_remove()
     await enrollment_store(hass, entry, vin).async_remove()
     if coordinator:

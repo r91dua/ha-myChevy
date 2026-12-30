@@ -71,6 +71,48 @@ Keep GitHub connected in Marketplace. Home Assistant [checks custom repositories
 - **Full vehicle data interval** controls scheduled stored-data reads. Zero disables that schedule. Use 1440 minutes for a daily read. Setup, manual actions, push registration, alert-triggered reads and disconnected command status checks can still use the network. Frequent reads may trigger rate limits.
 - **Read vehicle data after charging alerts** requests stored readings at most once a minute when a charging hint contains one matching VIN. Turn this off if you want to avoid these reads. EV telemetry in a command response is handled separately.
 
+### Charging, completed trips and read health in 0.6.2
+
+Update and restart HA with your existing entry. Keep **Save notification payloads** off if you only need the summaries, sensors and automation events. All of the changes below work with capture off. No new entities, GM subscriptions or requests per poll are required.
+
+**Charging automations.** Listen for `chevy_push_received`. Filter on your **Push connection** entity ID, `vehicle_match: matched` and `kind: charging_hint`. Use `alert_type` to tell the two messages apart. The test Equinox received these codes without a `notificationType` field.
+
+| GM event or service code | HA alert_type |
+| --- | --- |
+| `EV_CHARGE_START` | `charging.started` |
+| `EV_CHARGE_COMPLETE` | `completed` |
+
+For example, use this event trigger with your own entity ID to detect completion.
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: chevy_push_received
+    event_data:
+      entity_id: binary_sensor.example_push_connection
+      vehicle_match: matched
+      kind: charging_hint
+      alert_type: completed
+```
+
+An alert alone does not change a measurement. When a disconnected plug reading is newer than the reported charging state, **Charging state** shows `not_connected`. Its attributes show `inferred_from: plug_status` and the original `raw_charge_state`. The polling mode uses the same decision.
+
+**Completed trips.** With Digital Twin enabled, listen for `chevy_trip_completed` and filter on your **Vehicle data status** entity ID. HA records the first trip end silently, then fires when both the reported end time and end odometer advance. The event includes `entity_id`, `config_entry_id`, `ended_at` (UTC) and `odometer_delta_km`. That distance can span several drives if GM skips reports. The event can arrive late and works even if ignition stayed off in HA for the entire drive. It leaves the ignition sensor unchanged and requires no Firebase subscription.
+
+**Read health.** Check these existing entities after restarting. Counters and last successful read times start fresh on integration load.
+
+| Entity | Attributes |
+| --- | --- |
+| Vehicle data status | `digital_twin_last_success`, `digital_twin_success_count`, `digital_twin_failure_count`, `last_trip_end` |
+| Vehicle data status | `next_full_read`, `full_read_last_success`, `full_read_success_count`, `full_read_partial_count`, `full_read_failure_count` |
+| Push connection | `reconnect_count` counts recoveries after the initial connection |
+
+A valid Digital Twin check counts even if only some fields arrive or nothing changes. The full read can still show **Cached**. Full read counts include initial, scheduled, manual and alert-triggered reads. Skipped busy or cooldown slots do not count as failures.
+
+The first load of 0.6.2 starts the configured full interval. Future restarts keep the deadline. If overdue, HA schedules one read shortly after startup and resumes the configured interval. A manual or charging-alert read leaves the scheduled deadline in place. Set the interval to zero to clear it.
+
+The new behavior has offline fixture coverage. Live delivery and timing can vary by account and vehicle.
+
 ### Odometer fix in 0.6.1
 
 After updating, restart Home Assistant and keep your existing entry. An EV refresh that completes before its matching Firebase response can now update **Odometer** directly. When GM sources disagree, the integration compares cumulative distances in kilometres and uses measurement times to break ties. The sensor keeps the winning reading’s metadata. This change applies to the current reading and restored data. It does not rewrite Recorder history or affect Trip A.

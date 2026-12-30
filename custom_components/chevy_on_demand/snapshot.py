@@ -32,6 +32,7 @@ class Snapshot:
     ev_source: str | None = None
     polled_health: dict[str, str] = field(default_factory=dict)
     twin: dict[str, Reading] = field(default_factory=dict)
+    last_trip: Reading | None = None
     ev_times: dict[str, float] = field(default_factory=dict)
 
     def note_partial_ev(self, fields: dict, received: str) -> None:
@@ -58,6 +59,30 @@ class Snapshot:
         if key in EV_KEYS and getattr(self.metrics, key) is not None:
             return self.ev_times.get(key, fallback)
         return 0
+
+    def ev_sample(self, key: str) -> tuple[Scalar, float]:
+        if row := self.twin.get(key):
+            return row.value, row.reported
+        return getattr(self.metrics, key, None), self._ev_time(key)
+
+    def unplug_supersedes_charge(self) -> bool:
+        """Keep the raw GM state intact and resolve only a strictly newer unplug."""
+        plug, unplugged_at = self.ev_sample("plug_status")
+        state, reported = self.ev_sample("charge_state")
+        return (
+            plug == "disconnected" and state not in (None, "not_connected")
+            and 0 < reported < unplugged_at <= dt_util.utcnow().timestamp() + 300
+        )
+
+    def observe_trip(self, trip: Reading | None) -> bool:
+        """Track session ends separately from live odometer updates."""
+        if trip is None or trip.reported > dt_util.utcnow().timestamp():
+            return False
+        previous = self.last_trip
+        if previous and (trip.reported <= previous.reported or trip.value < previous.value):
+            return False
+        self.last_trip = trip
+        return True
 
     def _health_time(self, key: str) -> float:
         if key not in HEALTH_KEYS or key not in self.health.readings:
@@ -133,6 +158,8 @@ class Snapshot:
         data: dict[str, Any] = {"fetched_at": self.fetched_at}
         if self.twin:
             data["digital_twin"] = {key: asdict(row) for key, row in self.twin.items()}
+        if self.last_trip:
+            data["last_trip"] = asdict(self.last_trip)
         if self.ev_times:
             data["ev_times"] = self.ev_times
         if self.metrics is not None:
@@ -219,8 +246,10 @@ class Snapshot:
                     and (stamp := number(raw)) is not None and 946684800 <= stamp <= now + 300
                 }
             snapshot.twin = restore_readings(data.get("digital_twin"), now)
+            saved_trip = restore_readings({"odometer": data.get("last_trip")}, now)
+            snapshot.observe_trip(saved_trip.get("odometer"))
             snapshot.merge_twin({})
-        return snapshot if snapshot.cached_sources or snapshot.twin else None
+        return snapshot if snapshot.cached_sources or snapshot.twin or snapshot.last_trip else None
 
 
 def _cached_diagnostics(records: dict[str, Any]) -> dict[str, dict[str, Scalar]]:

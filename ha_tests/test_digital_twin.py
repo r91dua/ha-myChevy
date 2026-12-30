@@ -8,16 +8,17 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events, async_fire_time_changed
 
 from custom_components.chevy_on_demand import CONFIG_ENTRY_MINOR_VERSION, DOMAIN, Snapshot
 from custom_components.chevy_on_demand.digital_twin import parse_response
 from custom_components.chevy_on_demand.ev_metrics import Metrics
 from custom_components.chevy_on_demand.http import GM_HOST, CloudError
 from custom_components.chevy_on_demand.status_poll import merge_status
-from custom_components.chevy_on_demand.storage import account_key
+from custom_components.chevy_on_demand.storage import account_key, schedule_store, vehicle_key
+from custom_components.chevy_on_demand.telemetry import VehicleHealth
 from custom_components.chevy_on_demand.twin_poll import CONF_TWIN, INTERVALS
-from custom_components.chevy_on_demand.vehicle import VehicleClient
+from custom_components.chevy_on_demand.vehicle import ControlSupport, VehicleClient
 
 VIN = "1GC00000000001234"
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
@@ -115,7 +116,10 @@ async def vehicle(hass):
         options={"push_enabled": False, "poll_interval_minutes": 1440},
     )
     entry.add_to_hass(hass)
-    store = SimpleNamespace(async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}))
+    store = SimpleNamespace(
+        async_load=AsyncMock(return_value={"refresh_token": "fixture", "subject": "fixture"}),
+        async_remove=AsyncMock(),
+    )
     with (
         patch("custom_components.chevy_on_demand.token_store", return_value=store),
         patch.object(VehicleClient, "digital_twin", new_callable=AsyncMock) as read,
@@ -416,3 +420,172 @@ async def test_odometer_health_ahead_of_push_and_status_poll(hass, vehicle):
     assert current.state == initial.state
     assert current.attributes["source"] == "status_poll"
     assert current.attributes["fetched_at"] == initial.attributes["fetched_at"]
+
+
+def sensor(hass, key):
+    return hass.states.get(er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{VIN}_{key}"))
+
+
+@pytest.mark.parametrize("capture", [False, True])
+async def test_completed_trip_without_ignition_or_push(hass, vehicle, capture):
+    entry, read, full = vehicle
+    events = async_capture_events(hass, "chevy_trip_completed")
+    await configure(hass, entry, save_notification_payloads=capture)
+    now = dt_util.utcnow()
+
+    async def end(seconds, distance):
+        body = response(now + timedelta(seconds=seconds))
+        trip = body["data"]["vehicle"]["driveSessions"]["driveSessionHistory"]["reports"][0]["data"]
+        trip["driveEndOdometer"]["value"] = distance
+        read.return_value = body
+        await tick(hass, 901)
+
+    await end(-120, 123)
+    assert not events
+    # A more recent direct odometer must not hide a completed drive.
+    await entry.runtime_data.async_apply_ev_push({"soc": 65, "odo": 130, "utc": now.timestamp()}, now.isoformat())
+    await end(-60, 129.5)
+    assert [event.data for event in events] == [{
+        "entity_id": sensor(hass, "data_status").entity_id,
+        "config_entry_id": entry.entry_id,
+        "ended_at": (now - timedelta(seconds=60)).isoformat(),
+        "odometer_delta_km": 6.5,
+    }]
+    assert sensor(hass, "ignition").state == "off"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await end(-60, 129.5)
+    await end(-70, 140)
+    await end(-50, 128)
+    await end(120, 145)
+    await end(-40, 129.5)
+    assert len(events) == 1
+    await end(-30, 131)
+    assert len(events) == 2 and events[-1].data["odometer_delta_km"] == 1.5
+    assert sensor(hass, "data_status").attributes["last_trip_end"] == events[-1].data["ended_at"]
+    full.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state", ["complete", "charging"])
+async def test_newer_unplug_controls_display_and_mode(hass, vehicle, state):
+    entry, read, _ = vehicle
+    await configure(hass, entry)
+    now = dt_util.utcnow()
+    body = response(now - timedelta(seconds=60), state=state)
+    read.return_value = body
+    await tick(hass, 3)
+    assert sensor(hass, "charge_state").state == state  # Equal timestamps.
+    plug = body["data"]["vehicle"]["vehicleStatus"]["ev"]["EV_PLUG_STATE"]
+    plug["cts"] = (now - timedelta(seconds=30)).isoformat()
+    await tick(hass, 901)
+    charge = sensor(hass, "charge_state")
+    assert charge.state == "not_connected"
+    assert charge.attributes["reported_at"] == plug["cts"]
+    assert charge.attributes["raw_charge_state"] == state
+    assert entry.runtime_data.twin.mode == "parked"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert sensor(hass, "charge_state").state == "not_connected"
+    await entry.runtime_data.async_apply_ev_push(
+        {"cstate": "active", "utc": now.timestamp(), "soc": 70}, now.isoformat(),
+    )
+    assert sensor(hass, "charge_state").state == "charging"
+    assert entry.runtime_data.twin.mode == "charging"
+
+
+async def test_twin_success_is_independent_of_field_changes_and_failures(hass, vehicle):
+    entry, read, _ = vehicle
+    await configure(hass, entry)
+    read.return_value = response(dt_util.utcnow())
+    await tick(hass, 3)
+    await tick(hass, 901)
+    status = sensor(hass, "data_status").attributes
+    assert status["digital_twin_success_count"] == 2 and not status["digital_twin_updated_fields"]
+    success = status["digital_twin_last_success"]
+    assert success and not status["full_read_last_success"]
+    async with entry.runtime_data.request_lock:
+        await tick(hass, 901)
+    read.side_effect = CloudError(403)
+    await tick(hass, 901)
+    status = sensor(hass, "data_status").attributes
+    assert status["digital_twin_last_success"] == success
+    assert status["digital_twin_failure_count"] == 1 and status["digital_twin_success_count"] == 2
+
+
+@pytest.mark.parametrize("seconds", [90, -172800])
+async def test_full_deadline_reload_and_overdue(hass, vehicle, seconds):
+    entry, read, full = vehicle
+    store = schedule_store(hass, vehicle_key(entry, VIN))
+    due = dt_util.utcnow() + timedelta(seconds=seconds)
+    await store.async_save({"seconds": 86400, "due": due.isoformat()})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    owner = entry.runtime_data
+    assert owner.full.due == due and owner.update_interval == timedelta(days=1)
+    owner.client.auth.access_token = AsyncMock(return_value="fixture")
+    owner.client.health = AsyncMock(return_value=VehicleHealth())
+    owner.client.capabilities = AsyncMock(return_value=ControlSupport())
+    full.return_value = Metrics.from_record({"soc": 65})
+    if seconds > 0:
+        await owner.async_read_now()
+        assert owner.full.due == due
+        await tick(hass, 60)
+        full.assert_awaited_once()
+        full.reset_mock()
+    await tick(hass, 100)
+    full.assert_awaited_once_with(VIN)
+    assert owner.full.due > dt_util.utcnow()
+    assert (await store.async_load())["due"] == owner.full.due.isoformat()
+    attrs = sensor(hass, "data_status").attributes
+    assert attrs["full_read_last_success"] and attrs["next_full_read"] == owner.full.due.isoformat()
+    assert attrs["full_read_success_count"] == (2 if seconds > 0 else 1)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await tick(hass, 100)
+    full.assert_awaited_once()
+    await configure(hass, entry, False, poll_interval_minutes=0)
+    assert entry.runtime_data.full.due is None
+    assert await schedule_store(hass, vehicle_key(entry, VIN)).async_load() is None
+    read.assert_not_awaited()
+
+
+def test_odometer_without_session_end_is_not_trip_evidence():
+    now = dt_util.utcnow()
+    body = response(now)
+    trip = body["data"]["vehicle"]["driveSessions"]["driveSessionHistory"]["reports"][0]["data"]
+    del trip["sessionEndTs"]
+    trip["driveEndOdometer"]["cts"] = now.isoformat()
+    readings, _ = parse_response(body, VIN, now.timestamp())
+    assert "odometer" not in readings
+
+
+async def test_partial_push_unplug_keeps_original_state_and_clocks(hass, vehicle):
+    entry, _, _ = vehicle
+    owner = entry.runtime_data
+    now = dt_util.utcnow()
+    await owner.async_apply_ev_push(
+        {"soc": 70, "cstate": "complete", "cplug": "connected", "utc": now.timestamp() - 30},
+        now.isoformat(),
+    )
+    await owner.async_apply_ev_push(
+        {"soc": 70, "cplug": "disconnected", "utc": now.timestamp()}, now.isoformat(),
+    )
+    assert sensor(hass, "charge_state").state == "not_connected"
+    assert sensor(hass, "charge_state").attributes["inferred_from"] == "plug_status"
+    assert owner.data.metrics.charge_state == "complete"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert sensor(hass, "charge_state").state == "not_connected"
+
+
+async def test_full_read_counts_partial_failure_and_removal(hass, vehicle):
+    entry, _, full = vehicle
+    owner = entry.runtime_data
+    owner.client.auth.access_token = AsyncMock(return_value="fixture")
+    owner.client.health = AsyncMock(return_value=VehicleHealth())
+    owner.client.capabilities = AsyncMock(return_value=ControlSupport())
+    full.side_effect = CloudError(503)
+    await owner.async_refresh()
+    owner.client.auth.access_token.side_effect = CloudError(503)
+    await owner.async_refresh()
+    assert owner.full.failure_count == owner.full.partial_count == 1
+    assert owner.full.success_count == 0 and owner.full.last_success is None
+    key = vehicle_key(entry, VIN)
+    assert await schedule_store(hass, key).async_load()
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert await schedule_store(hass, key).async_load() is None

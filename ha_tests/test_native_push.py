@@ -2080,3 +2080,46 @@ async def test_multi_vehicle_cabin_target_is_local_and_survives_reload(hass):
         await second.async_send(Command.START)
         net.commands.assert_awaited_once_with(SECOND.vin, Command.START, None, cabin_temperature_c=22)
         await hass.config_entries.async_remove(entry.entry_id)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("code,label", [
+    ("EV_CHARGE_START", "charging.started"), ("EV_CHARGE_COMPLETE", "completed"),
+])
+async def test_charge_code_automation_without_notification_type(hass, capture, code, label):
+    with network() as net:
+        events = async_capture_events(hass, push.EVENT)
+        entry = await login(hass, save_notification_payloads=capture)
+        listener = await asyncio.wait_for(net.clients.get(), 2)
+        receiver = entry.runtime_data.push
+        assert receiver.attributes["reconnect_count"] == 0
+        receiver._state("reconnecting")
+        receiver._state("registered", True)
+        receiver._state("registered", True)
+        assert receiver.attributes["reconnect_count"] == 1
+
+        payload = {"data": {"vin": VIN, "eventCode": code, "serviceCode": code}}
+        listener.callback({"data": {"vin": VIN[:-1] + "5", "eventCode": code}}, "foreign", None)
+        listener.callback(payload, "charge", None)
+        listener.callback(payload, "charge", None)
+        await hass.async_block_till_done()
+        assert net.reads.await_count == 2  # Initial read and one matching hint.
+        assert len(events) == 2 and events[0].data["vehicle_match"] == "other"
+        assert events[1].data == {
+            "entity_id": receiver.entity_id, "config_entry_id": entry.entry_id,
+            "alert_type": label, "kind": "charging_hint", "vehicle_match": "matched",
+        }
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        row = entry.runtime_data.push.history.records[0].public()
+        assert row["alert_type"] == label and row["event_code"] == row["service_code"] == code
+        assert row.get("payload") == (payload if capture else None)
+        assert len(events) == 2
+
+
+async def test_charge_labels_require_unambiguous_codes():
+    from custom_components.chevy_on_demand.notifications import notification_type
+
+    assert notification_type({"data": {"serviceCode": "EV_CHARGE_COMPLETE"}}) == "completed"
+    assert notification_type({"data": {"body": "EV_CHARGE_START"}}) is None
+    assert notification_type({"data": {"eventCode": ["EV_CHARGE_START"]}}) is None
+    assert notification_type({"eventCode": "EV_CHARGE_START", "serviceCode": "EV_CHARGE_COMPLETE"}) is None

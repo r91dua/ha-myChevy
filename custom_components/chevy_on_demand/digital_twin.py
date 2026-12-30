@@ -150,7 +150,9 @@ def parse_response(body: dict, vin: str, now: float) -> tuple[dict[str, Reading]
     reports = _get(vehicle, "driveSessions", "driveSessionHistory", "reports")
     if isinstance(reports, list) and len(reports) == 1:
         trip = _get(reports[0], "data")
-        add("odometer", _get(trip, "driveEndOdometer"), _get(trip, "sessionEndTs", "value"))
+        # The odometer clock alone cannot establish that a drive ended.
+        if (ended := _get(trip, "sessionEndTs", "value")) is not None:
+            add("odometer", _get(trip, "driveEndOdometer"), ended)
     if not readings:
         raise CloudError(reason="unexpected_payload")
     return readings, partial

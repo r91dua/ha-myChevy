@@ -187,3 +187,11 @@ On the test Equinox an HTTP refresh supplied the same cumulative distance as the
 Compare current EV and health distances regardless of delivery method. Use their field clocks to break ties. Retain a higher trip-end reading when direct sources lag, including after reload. Use the same source for the displayed distance and metadata. Apply these rules only to cumulative distance. Do not add a persisted lifetime maximum or replay old notifications.
 
 The myChevrolet 8.24.0 boundary alert flow reads saved areas and per-vehicle notification settings. Its device toggle preserves contact IDs, filters out the current device and adds it back when enabled, then submits the whole recipient list. A concurrent phone edit could be lost. No isolated add-device operation was confirmed. Keep boundary membership read-only and separate from general preference enrollment. Existing Firebase label handling does not prove delivery.
+
+## 0.6.2 — Separate event evidence, measurement clocks and read health
+
+A charging alert can arrive without a notification type. Map the two observed GM codes to existing automation labels. Keep the matching vehicle and optional read checks in place. A strictly newer unplug supersedes stale charging state for display and timer selection only.
+
+A short drive can fit between two parked checks. Use the existing Digital Twin session end and cumulative kilometres for a separate completion event. Require both to advance from a saved baseline. Never synthesize ignition transitions, assume exactly one drive or replay the first report. Do not request more data to fill the gap.
+
+Save a private per-vehicle deadline so frequent restarts cannot defer daily full reads indefinitely. Preserve the configured intervals, zero-disable behavior and GM cooldowns. Consume at most one overdue slot. Track full read outcomes separately from valid Digital Twin responses and receiver reconnects. These counters describe the current integration run and require no payload storage.

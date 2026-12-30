@@ -10,24 +10,27 @@ from time import monotonic
 from uuid import uuid4
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .command_push import CommandReply
 from .commands import CommandManager
+from .digital_twin import Reading
 from .ev_metrics import Metrics, merge_ev_record, reported_time
 from .ev_push import EVResponse
 from .ev_session import error_detail
+from .full_poll import FullPoll
 from .garage import CONF_POLL_INTERVAL, local_options, vehicles
 from .http import AuthError, CloudError
 from .notification_history import Notification
 from .push import PushManager
 from .snapshot import Snapshot
 from .status_poll import merge_status, status_sections
-from .storage import DOMAIN, snapshot_store, vehicle_key
+from .storage import DOMAIN, schedule_store, snapshot_store, vehicle_key
 from .twin_poll import TwinPoll
 from .vehicle import (
     CABIN_START_COMMAND,
@@ -79,6 +82,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         self._snapshot_store = snapshot_store(hass, vehicle_key(entry, self.vin))
         self.push = PushManager(hass, entry, self)
         self._retry_at = 0.0
+        self.full = FullPoll(schedule_store(hass, vehicle_key(entry, self.vin)))
         self.twin = TwinPoll(self)
         self.refresh_results: dict[str, RefreshResult] = {}
         self.commands = CommandManager(self)
@@ -102,8 +106,29 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             return
         self._async_unsub_refresh()
         self.update_interval = interval
+        await self.full.configure(interval)
+        self.async_update_listeners()
         if self._listeners and not hass.is_stopping:
             self._schedule_refresh()
+
+    @callback
+    def _schedule_refresh(self) -> None:
+        """Let HA own cancellation and debouncing, with a shorter first delay on reload."""
+        interval = self.update_interval
+        if interval and self.full.due:
+            seconds = (self.full.due - dt_util.utcnow()).total_seconds()
+            self.update_interval = timedelta(seconds=max(5, seconds))
+        try:
+            super()._schedule_refresh()
+        finally:
+            self.update_interval = interval
+
+    async def _handle_refresh_interval(self, _now=None) -> None:
+        # Only the HA timer consumes a slot. Manual and alert reads leave it in place.
+        if self.update_interval is None:
+            return
+        self.full.advance(self.update_interval)
+        await super()._handle_refresh_interval(_now)
 
     @contextmanager
     def _track_refresh(self, key: str) -> Iterator[RefreshResult]:
@@ -239,19 +264,42 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
         async with self._snapshot_lock:
             snapshot = self.data or Snapshot()
             updated = snapshot.merge_twin(readings)
-            if updated:
+            previous = snapshot.last_trip
+            new_end = snapshot.observe_trip(readings.get("odometer"))
+            if updated or new_end:
                 self.data = snapshot
                 await self._snapshot_store.async_save(snapshot.as_cache())
+            # Establish the first baseline silently, even when the user upgrades.
+            if new_end and previous and snapshot.last_trip.value > previous.value:
+                self._trip_completed(snapshot.last_trip, previous)
             # The twin timer publishes once, without resetting the full refresh timer.
             return updated
 
+    @callback
+    def _trip_completed(self, current: Reading, previous: Reading) -> None:
+        entity_id = er.async_get(self.hass).async_get_entity_id("sensor", DOMAIN, f"{self.vin}_data_status")
+        self.hass.bus.async_fire("chevy_trip_completed", {
+            "entity_id": entity_id,
+            "config_entry_id": self.config_entry.entry_id,
+            "ended_at": current.attributes()["reported_at"],
+            "odometer_delta_km": round(current.value - previous.value, 3),
+        })
+
     async def _async_update_data(self) -> Snapshot:
         async with self.request_lock:
+            await self.full.flush()
             if self.in_cooldown:
                 raise UpdateFailed("Chevrolet requests are temporarily in cooldown.")
-            return await self._read_snapshot()
+            try:
+                snapshot = await self._read_snapshot()
+            except (HomeAssistantError, OSError):
+                self.full.failure_count += 1
+                raise
+            self.full.observe(snapshot)
+            return snapshot
 
     async def async_restore_cache(self) -> None:
+        await self.full.configure(self.update_interval)
         try:
             saved = await self._snapshot_store.async_load()
         except HomeAssistantError, OSError:
@@ -328,6 +376,7 @@ class OnDemandCoordinator(DataUpdateCoordinator[Snapshot]):
             elif snapshot.metrics and "charging" not in snapshot.cached_sources and (check := self.commands.charge_check):
                 check.observe(snapshot.metrics.extra)
             if self.data:
+                snapshot.last_trip = self.data.last_trip
                 snapshot.twin = dict(self.data.twin)
                 snapshot.merge_twin({})
             if snapshot.fetched_at.keys() - snapshot.cached_sources:

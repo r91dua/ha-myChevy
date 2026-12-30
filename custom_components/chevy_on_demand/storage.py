@@ -44,6 +44,10 @@ def snapshot_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
     return _private_store(hass, "snapshot.", entry_id)
 
 
+def schedule_store(hass: HomeAssistant, identifier: str) -> Store:
+    return _private_store(hass, "schedule.", identifier)
+
+
 def push_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
     return _private_store(hass, "push.", entry.entry_id)
 

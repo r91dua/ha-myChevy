@@ -69,7 +69,10 @@ class PushManager:
         self.history = NotificationHistory(
             hass, entry, self.vehicle, vin=coordinator.vin, save_payloads=entry.options.get(CONF_SAVE_PAYLOADS) is True
         )
-        self.attributes = {"registration": "disabled", "messages": 0, "discarded_messages": 0}
+        self.attributes = {
+            "registration": "disabled", "messages": 0, "discarded_messages": 0, "reconnect_count": 0,
+        }
+        self._was_connected = False
         self.connected = False
         self.disconnected = asyncio.Event()
         self.disconnected.set()
@@ -90,6 +93,12 @@ class PushManager:
             for other in self._others():
                 other._state(status, connected)
         self.attributes["registration"] = status
+        if connected and not self.connected:
+            if self._was_connected:
+                self.attributes["reconnect_count"] += 1
+            self._was_connected = True
+        elif status == "disabled":
+            self._was_connected = False
         self.connected = connected
         if connected:
             self.disconnected.clear()

@@ -1,5 +1,7 @@
 """Readings and support from the latest vehicle snapshot."""
 
+from datetime import UTC, datetime
+
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -387,6 +389,8 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             return "Partial" if snapshot.errors or snapshot.cached_sources else "Updated"
         if key == "ev_details":
             return len(snapshot.metrics.extra) if snapshot.metrics else None
+        if key == "charge_state" and snapshot.unplug_supersedes_charge():
+            return "not_connected"
         if reading := snapshot.twin.get(key):
             return reading.value
         if (ev_value := _preferred_ev_reading(snapshot, key)) is not None:
@@ -415,7 +419,9 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
             ) if value is not None}
         snapshot = self.coordinator.data
         if snapshot is None:
-            return self.coordinator.twin.diagnostics() if key == "data_status" else None
+            if key == "data_status":
+                return {**self.coordinator.full.diagnostics(), **self.coordinator.twin.diagnostics()}
+            return None
         if key == "command_result" and (check := self.coordinator.commands.charge_check):
             return check.attributes()
         if key == "control_support":
@@ -446,9 +452,20 @@ class ChevySensor(CoordinatorEntity[OnDemandCoordinator], SensorEntity):
         if key == "data_status":
             return {
                 **snapshot.errors,
+                **self.coordinator.full.diagnostics(),
                 **self.coordinator.twin.diagnostics(),
+                "last_trip_end": snapshot.last_trip.attributes()["reported_at"] if snapshot.last_trip else None,
                 "fetched_at": snapshot.fetched_at,
                 "cached_sources": sorted(snapshot.cached_sources),
+            }
+        if key == "charge_state" and snapshot.unplug_supersedes_charge():
+            plug = snapshot.twin.get("plug_status")
+            _, stamp = snapshot.ev_sample("plug_status")
+            return {
+                **(plug.attributes() if plug else snapshot.freshness("charging")),
+                "reported_at": datetime.fromtimestamp(stamp, UTC).isoformat(),
+                "inferred_from": "plug_status",
+                "raw_charge_state": snapshot.ev_sample(key)[0],
             }
         if reading := snapshot.twin.get(key):
             return reading.attributes()

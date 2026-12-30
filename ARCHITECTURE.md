@@ -22,6 +22,7 @@ Changing membership commits the new selection and any pending additions or confi
 | GM One session expiry, header updates and vehicle architecture validation | `ev_session.py`, `VehicleClient._ev_session` and `VehicleClient._accept_ev_header` |
 | Vehicle details selection, permission filtering and diagnostic names | `vehicle_details.py`, called by `vehicle.command_support` and revalidated in `snapshot.py` |
 | Stored reads, explicit EV refresh, cooldown and publishing readings | `coordinator.py` |
+| Full read schedule | `full_poll.py` owns the private deadline and outcome counts. The coordinator reuses HA scheduling, listener cancellation and debouncing. It supplies the remaining delay only while scheduling and advances the deadline only in the interval callback. |
 | Cached Digital Twin reads | `twin_poll.py` owns the per-vehicle timer, mode and backoff. `VehicleClient.digital_twin` submits the query in `digital_twin.py`. The parser returns only validated, dated entity values. |
 | Command submission, early replies, pending request and disconnected checks | `commands.py` |
 | Comparing requested battery targets and active charging with fresh measurements | `charge_check.py`, shown on Last remote command by `sensor.py` |
@@ -68,3 +69,11 @@ The timer shares the coordinator's outbound request lock and cooldown. While HTT
 For the cumulative odometer, `Snapshot.ev_odometer` selects between EV and vehicle health data. Both the sensor value and its freshness attributes use that decision. `Snapshot._merge_trip_odometer` retains a higher trip-end value through a stale direct read and cache restoration. Other fields keep their own timestamp rules.
 
 The timer calls `async_update_listeners` without rescheduling full reads. It is stopped on disable and unload. The private snapshot accepts older files without the new optional keys. Test scheduler, parser, cache and UI behavior with `ha_tests/test_digital_twin.py`.
+
+## Charging and completed drives in 0.6.2
+
+`notifications.py` maps exact charge codes to existing alert types before capture. `firebase_details.py` allows those same codes through the incoming and restored summary filters. The push manager counts transitions back to connected after the initial connection.
+
+`Snapshot.ev_sample` selects the winning field and its clock. The charging sensor and timer share `unplug_supersedes_charge`. The snapshot retains the original charging measurement.
+
+A session-end odometer can be older than a live measurement. `Snapshot.observe_trip` tracks the last accepted end independently. Under the snapshot lock, the coordinator saves the new baseline before publishing `chevy_trip_completed`. A full read carries forward that baseline. Restore never fires an event. Test both the first load and reload with the fixture suite whenever HA scheduling changes.

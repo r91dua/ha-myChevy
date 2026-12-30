@@ -11,10 +11,13 @@ This integration can send real vehicle commands. Use an account and vehicle you 
 | Vehicle and device | HA config entries and registries contain vehicle identifiers, a generated device ID, options and an account identifier derived from the login subject. |
 | Push receiver | A separate private HA store holds installation-specific Google credentials, receiver keys, destination token when available and registration status. The destination is sent to GM along with the account email and this device's identity during enrollment. |
 | Readings | The local snapshot can include last reported GPS coordinates, vehicle health and supported controls. HA history, logs, dashboards, automations and backups can retain data independently. |
+| Full read schedule | A private per-vehicle store holds the interval and next deadline. Disabling the schedule or removing the vehicle clears it. |
 | Vehicle details | The controls snapshot includes selected capability data such as equipment codes, permissions, supported diagnostics, feature flags and command metadata. The integration excludes the OnStar account section, postal address, device IDs and command URLs. |
 | Notification history | Up to 50 entries with timestamps, vehicle match, refresh outcome, recognized Firebase event, service, route, type, command and status labels, optional numeric EV rejection codes (401 or 403), and a private deduplication fingerprint. Capture is off by default. |
 
 Optional Digital Twin polling can increase the frequency of location, ignition and charging history. The snapshot stores selected measurements and timestamps, including GPS when available. This works independently of notification payload capture. The integration discards raw GraphQL responses and error messages. Turning off polling leaves previously saved readings and HA history intact.
+
+In 0.6.2 the snapshot retains the latest accepted trip-end time and odometer sample for deduplication. The Vehicle data status sensor can reveal the last trip time. The `chevy_trip_completed` event exposes the end time, change in kilometres and local HA entity and entry IDs even with capture off. Activity may be visible to listeners and in automation traces. The event excludes coordinates, VIN and GM trip identifiers.
 
 Starting in 0.5.28, a person who can read Notification history can see recognized Firebase labels even with capture off. An alert label and its time may reveal activity such as a trip or theft alarm. The summary filters both incoming and restored values against fixed lists. Unknown strings, message text, URLs, trip IDs and coordinates stay out of the summary.
 
